@@ -17,7 +17,7 @@ struct ContentView: View {
                     emptyState
                 } else {
                     List {
-                        Section("Fichiers RAW (\(items.count))") {
+                        Section("Photos (\(items.count))") {
                             ForEach(items) { item in
                                 Button { selected = item } label: { row(item) }
                                     .buttonStyle(.plain)
@@ -71,12 +71,12 @@ struct ContentView: View {
         VStack(spacing: 18) {
             Image(systemName: "camera.aperture")
                 .font(.system(size: 64)).foregroundStyle(.teal)
-            Text("Développement RAW avec LibRaw")
+            Text("Développement RAW et photos")
                 .font(.title2.bold())
-            Text("Ouvre un ou plusieurs fichiers RAW : DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2 et bien d'autres. Aperçu intégré, métadonnées, exposition, balance des blancs, recadrage, export JPEG, TIFF ou PNG, en lot si tu veux.")
+            Text("Ouvre des fichiers RAW (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2…) ou des photos normales JPEG, HEIC et PNG. Aperçu, métadonnées, exposition, balance des blancs, recadrage, export JPEG, TIFF ou PNG, en lot si tu veux.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
             Button { showImporter = true } label: {
-                Label("Ouvrir des fichiers RAW", systemImage: "folder.badge.plus")
+                Label("Ouvrir des photos", systemImage: "folder.badge.plus")
                     .font(.headline).padding(.horizontal, 8)
             }
             .buttonStyle(.borderedProminent)
@@ -98,6 +98,8 @@ struct ContentView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).font(.headline).lineLimit(1)
+                Text(item.kind == .raw ? "RAW · LibRaw" : item.kind == .image ? "Photo" : "Non pris en charge")
+                    .font(.caption2).foregroundStyle(.secondary)
                 if let m = item.metadata {
                     Text("\(m.cameraName) · \(m.width)×\(m.height)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -130,7 +132,11 @@ struct ContentView: View {
                 items.append(contentsOf: imported)
                 busy = false
                 if !failures.isEmpty { message = failures.joined(separator: "\n") }
-                if imported.count == 1 { selected = imported.first }
+                if imported.count == 1, let first = imported.first, first.isSupported {
+                    selected = first
+                } else if imported.count == 1, let error = imported.first?.error {
+                    message = error
+                }
             }
         }
     }
@@ -138,20 +144,44 @@ struct ContentView: View {
     private func importPhotos(_ picks: [PhotosPickerItem]) async {
         busy = true
         var imported: [RawItem] = []
+        var failures: [String] = []
         for (index, pick) in picks.enumerated() {
-            if let data = try? await pick.loadTransferable(type: Data.self) {
-                let name = "photo-\(index + 1).dng"
-                if let url = try? RawEngine.importData(data, name: name) {
-                    imported.append(RawEngine.inspect(url))
+            do {
+                guard let data = try await pick.loadTransferable(type: Data.self), !data.isEmpty else {
+                    failures.append("Photo \(index + 1) : données introuvables, peut-être pas encore téléchargée depuis iCloud.")
+                    continue
                 }
+                // Vraie extension d'après le contenu : une photo normale
+                // (HEIC/JPEG) ne doit jamais être renommée .dng ni passer
+                // par LibRaw (crash de la 1.0).
+                let announced = pick.supportedContentTypes.first?.preferredFilenameExtension ?? ""
+                let ext = RawEngine.extensionForData(data, fallback: announced.lowercased())
+                let name = "photo-\(index + 1).\(ext)"
+                // Copie et inspection hors thread principal, une photo à
+                // la fois pour borner la mémoire.
+                let item = try await Task.detached(priority: .userInitiated) {
+                    let url = try RawEngine.importData(data, name: name)
+                    return RawEngine.inspect(url)
+                }.value
+                imported.append(item)
+            } catch {
+                failures.append("Photo \(index + 1) : \(error.localizedDescription)")
             }
         }
         items.append(contentsOf: imported)
         busy = false
         if imported.isEmpty {
-            message = "Aucune photo récupérée. Pour un vrai RAW, passe par Fichiers : Photos peut livrer un JPEG."
-        } else if imported.count == 1 {
-            selected = imported.first
+            message = failures.isEmpty
+                ? "Aucune photo récupérée. Réessaie, ou passe par Fichiers."
+                : failures.joined(separator: "\n")
+        } else if imported.count == 1, let first = imported.first {
+            if first.isSupported {
+                selected = first
+            } else if let error = first.error {
+                message = error
+            }
+        } else if !failures.isEmpty {
+            message = failures.joined(separator: "\n")
         }
     }
 }
@@ -166,7 +196,7 @@ struct AboutView: View {
     var body: some View {
         List {
             Section("À propos") {
-                LabeledContent("App", value: "RAW Studio 1.0")
+                LabeledContent("App", value: "RAW Studio 1.1")
                 LabeledContent("Moteur", value: "LibRaw \(LibRawBridge.version())")
                 Text("Version améliorée et non officielle construite autour de LibRaw, bibliothèque libre de décodage RAW, double licence LGPL-2.1 ou CDDL-1.0. Le développement fin reste plus poussé dans darktable sur ordinateur ; ici, tout se fait sur l'iPhone, hors ligne.")
                     .font(.footnote).foregroundStyle(.secondary)

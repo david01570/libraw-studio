@@ -42,4 +42,4 @@ Aucun décodage natif iOS n'est utilisé pour le RAW.
 
 GitHub Actions, runner macOS : récupération de LibRaw 0.22.3, XcodeGen,
 archive Release non signée, packaging `Payload/` en `.ipa`, artefact
-`RAWStudio-1.0-NON-SIGNE`.
+`RAWStudio-1.0-NON-SIGNE` (nom historique, IPA 1.1 dedans).

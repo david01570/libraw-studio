@@ -50,7 +50,7 @@ struct EditorView: View {
             if showBefore, let thumb = item.thumbnail {
                 Image(uiImage: thumb).resizable().scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 16))
-                VStack { Spacer(); Text("Aperçu intégré au RAW").font(.caption.bold())
+                VStack { Spacer(); Text(item.kind == .raw ? "Aperçu intégré au RAW" : "Photo d'origine").font(.caption.bold())
                     .padding(6).background(.thinMaterial, in: Capsule()).padding(.bottom, 10) }
             } else if let preview {
                 Image(uiImage: preview).resizable().scaledToFit()
@@ -120,14 +120,16 @@ struct EditorView: View {
             slider("Hautes lumières", value: $settings.highlights, range: -100...100)
             slider("Ombres", value: $settings.shadows, range: -100...100)
             slider("Netteté", value: $settings.sharpness, range: 0...100)
-            Toggle("Récupération des hautes lumières", isOn: $settings.highlightRecovery)
             Toggle("Noir et blanc", isOn: $settings.monochrome)
-            Picker("Qualité de dématriçage", selection: $settings.quality) {
-                Text("Rapide").tag(0); Text("Standard").tag(1)
-                Text("Haute").tag(2); Text("Maximale").tag(3)
-            }
-            Picker("Réduction du bruit", selection: $settings.noiseReduction) {
-                Text("Aucune").tag(0); Text("Légère").tag(1); Text("Forte").tag(2)
+            if item.kind == .raw {
+                Toggle("Récupération des hautes lumières", isOn: $settings.highlightRecovery)
+                Picker("Qualité de dématriçage", selection: $settings.quality) {
+                    Text("Rapide").tag(0); Text("Standard").tag(1)
+                    Text("Haute").tag(2); Text("Maximale").tag(3)
+                }
+                Picker("Réduction du bruit", selection: $settings.noiseReduction) {
+                    Text("Aucune").tag(0); Text("Légère").tag(1); Text("Forte").tag(2)
+                }
             }
         }
         .padding()
@@ -217,7 +219,7 @@ struct EditorView: View {
                 }
                 .buttonStyle(.bordered)
             }
-            Text("Export séparé, suffixe _developpe. L'original RAW n'est jamais écrasé.")
+            Text("Export séparé, suffixe _developpe. L'original n'est jamais écrasé.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding()
@@ -234,6 +236,10 @@ struct EditorView: View {
     }
 
     private func render() async {
+        guard item.isSupported else {
+            if preview == nil { message = item.error ?? "Format non pris en charge." }
+            return
+        }
         let url = item.url
         let current = settings
         let image = await Task.detached(priority: .userInitiated) {

@@ -34,22 +34,39 @@ struct DevelopSettings: Codable, Equatable {
     ]
 }
 
+enum PhotoKind: String, Hashable {
+    case raw        // décodé par LibRaw
+    case image      // JPEG / HEIC / PNG / TIFF… décodé par ImageIO, jamais par LibRaw
+    case unsupported
+}
+
 struct RawItem: Identifiable, Hashable {
     let id = UUID()
     var url: URL
     var name: String { url.lastPathComponent }
+    var kind: PhotoKind = .unsupported
     var metadata: LBRMetadata?
     var thumbnail: UIImage?
     var error: String?
+    var isSupported: Bool { kind != .unsupported && error == nil }
 }
 
 enum RawEngine {
     static let rawExtensions: Set<String> = [
         "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf",
         "orf", "rw2", "pef", "srw", "x3f", "iiq", "3fr", "fff", "erf", "kdc",
-        "dcr", "mos", "mrw", "rwl", "gpr", "bay", "cap", "eip", "fff", "mef",
+        "dcr", "mos", "mrw", "rwl", "gpr", "bay", "cap", "eip", "mef",
         "obm", "pxn", "qtk", "raw", "rdc", "sti"
     ]
+    static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "gif", "webp", "bmp"
+    ]
+
+    /// Garde-fous mémoire : au-delà, on refuse proprement au lieu de crasher.
+    static let maxFileBytes: Int64 = 600 * 1024 * 1024
+    static let maxPixels: Int64 = 120_000_000
+    static let thumbnailMaxPixel = 512
+    static let previewMaxPixel = 1600
 
     static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -57,23 +74,113 @@ enum RawEngine {
     static var originalsDir: URL { documents.appendingPathComponent("Originaux", isDirectory: true) }
     static var exportsDir: URL { documents.appendingPathComponent("Exports", isDirectory: true) }
 
-    /// Copie le fichier importé dans l'app. L'original n'est jamais modifié.
+    private static func frenchError(_ message: String, code: Int = 10) -> NSError {
+        NSError(domain: "RAWStudio", code: code,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    // MARK: - Détection du format réel (signature, pas le nom de fichier)
+    //
+    // Cause du crash 1.0 : une photo normale importée depuis Photos était
+    // renommée « photo-1.dng » et envoyée à LibRaw. Un HEIC partage le
+    // conteneur ISOBMFF du CR3 : LibRaw tentait de le parser comme un RAW.
+    // Désormais on lit la signature du fichier et une photo normale ne
+    // touche jamais LibRaw.
+
+    static func sniffKind(of url: URL) -> PhotoKind {
+        let ext = url.pathExtension.lowercased()
+        var head = Data()
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            head = (try? handle.read(upToCount: 32)) ?? Data()
+            try? handle.close()
+        }
+        let b = [UInt8](head)
+        func starts(_ bytes: [UInt8]) -> Bool {
+            b.count >= bytes.count && Array(b.prefix(bytes.count)) == bytes
+        }
+        // Signatures de photos normales : prioritaires sur l'extension.
+        if starts([0xFF, 0xD8, 0xFF]) { return .image }                       // JPEG
+        if starts([0x89, 0x50, 0x4E, 0x47]) { return .image }                 // PNG
+        if starts([0x47, 0x49, 0x46, 0x38]) { return .image }                 // GIF
+        if b.count >= 12, Array(b[0..<4]) == [0x52, 0x49, 0x46, 0x46],
+           Array(b[8..<12]) == [0x57, 0x45, 0x42, 0x50] { return .image }     // WebP
+        if b.count >= 12, Array(b[4..<8]) == [0x66, 0x74, 0x79, 0x70] {       // ISOBMFF
+            let brand = String(bytes: b[8..<12], encoding: .ascii) ?? ""
+            if ["heic", "heix", "hevc", "hevx", "mif1", "mif2", "msf1", "heim", "heis"].contains(brand) {
+                return .image                                                  // HEIC / HEIF
+            }
+            if brand.hasPrefix("crx") || ext == "cr3" { return .raw }          // Canon CR3
+            // Autre ISOBMFF (vidéo MP4/MOV…) : pas une photo.
+            if !rawExtensions.contains(ext) { return .unsupported }
+        }
+        if rawExtensions.contains(ext) { return .raw }
+        if imageExtensions.contains(ext) { return .image }
+        // Extension inconnue : laisser ImageIO trancher, sinon LibRaw.
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           CGImageSourceGetCount(source) > 0,
+           let type = CGImageSourceGetType(source) as String?,
+           UTType(type)?.conforms(to: .image) == true,
+           UTType(type)?.conforms(to: .rawImage) != true {
+            return .image
+        }
+        return .unsupported
+    }
+
+    /// Extension correcte pour des données venues de Photos, d'après leur signature.
+    static func extensionForData(_ data: Data, fallback: String) -> String {
+        let b = [UInt8](data.prefix(12))
+        if b.count >= 3, Array(b.prefix(3)) == [0xFF, 0xD8, 0xFF] { return "jpg" }
+        if b.count >= 4, Array(b.prefix(4)) == [0x89, 0x50, 0x4E, 0x47] { return "png" }
+        if b.count >= 12, Array(b[4..<8]) == [0x66, 0x74, 0x79, 0x70] {
+            let brand = String(bytes: b[8..<12], encoding: .ascii) ?? ""
+            if brand.hasPrefix("crx") { return "cr3" }
+            return "heic"
+        }
+        if b.count >= 4, (Array(b.prefix(4)) == [0x49, 0x49, 0x2A, 0x00]
+                           || Array(b.prefix(4)) == [0x4D, 0x4D, 0x00, 0x2A]) {
+            // TIFF ou RAW type DNG/NEF/CR2 : garder l'extension annoncée si RAW.
+            return rawExtensions.contains(fallback) ? fallback : "tiff"
+        }
+        return fallback.isEmpty ? "jpg" : fallback
+    }
+
+    // MARK: - Import (copie, original jamais modifié)
+
     static func importCopy(from url: URL) throws -> URL {
         try FileManager.default.createDirectory(at: originalsDir, withIntermediateDirectories: true)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        if values?.isRegularFile == false {
+            throw frenchError("« \(url.lastPathComponent) » n'est pas un fichier photo.")
+        }
+        if let size = values?.fileSize, Int64(size) > maxFileBytes {
+            throw frenchError("« \(url.lastPathComponent) » est trop gros (\(size / 1_048_576) Mo). Limite : 600 Mo.")
+        }
+        if let size = values?.fileSize, size == 0 {
+            throw frenchError("« \(url.lastPathComponent) » est vide.")
+        }
         var dest = originalsDir.appendingPathComponent(url.lastPathComponent)
         var index = 2
         while FileManager.default.fileExists(atPath: dest.path) {
             let base = url.deletingPathExtension().lastPathComponent
-            dest = originalsDir.appendingPathComponent("\(base)-\(index).\(url.pathExtension)")
+            let ext = url.pathExtension
+            dest = originalsDir.appendingPathComponent(ext.isEmpty ? "\(base)-\(index)" : "\(base)-\(index).\(ext)")
             index += 1
         }
-        try FileManager.default.copyItem(at: url, to: dest)
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            throw frenchError("Copie de « \(url.lastPathComponent) » impossible : \(error.localizedDescription)")
+        }
         return dest
     }
 
     static func importData(_ data: Data, name: String) throws -> URL {
+        guard !data.isEmpty else { throw frenchError("Photo vide, rien à importer.") }
+        guard Int64(data.count) <= maxFileBytes else {
+            throw frenchError("Photo trop grosse (\(data.count / 1_048_576) Mo). Limite : 600 Mo.")
+        }
         try FileManager.default.createDirectory(at: originalsDir, withIntermediateDirectories: true)
         var dest = originalsDir.appendingPathComponent(name)
         var index = 2
@@ -87,38 +194,209 @@ enum RawEngine {
         return dest
     }
 
+    // MARK: - Inspection (à appeler hors thread principal)
+
     static func inspect(_ url: URL) -> RawItem {
         var item = RawItem(url: url)
-        var error: NSString?
-        item.metadata = LibRawBridge.metadata(forPath: url.path, errorMessage: &error)
-        if item.metadata == nil { item.error = error as String? }
-        if let data = LibRawBridge.thumbnailJPEG(forPath: url.path) {
-            item.thumbnail = UIImage(data: data)
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            item.error = "Fichier vide ou illisible."
+            return item
+        }
+        guard size <= maxFileBytes else {
+            item.error = "Fichier trop gros (\(size / 1_048_576) Mo). Limite : 600 Mo."
+            return item
+        }
+
+        item.kind = sniffKind(of: url)
+        switch item.kind {
+        case .image:
+            inspectImage(&item)
+        case .raw:
+            var error: NSString?
+            item.metadata = LibRawBridge.metadata(forPath: url.path, errorMessage: &error)
+            if item.metadata == nil {
+                // RAW illisible par LibRaw : peut-être une photo normale
+                // déguisée. Dernier recours ImageIO, sinon refus propre.
+                var fallback = RawItem(url: url)
+                fallback.kind = .image
+                inspectImage(&fallback)
+                if fallback.error == nil {
+                    return fallback
+                }
+                item.kind = .unsupported
+                item.error = "Format non reconnu : ni RAW lisible par LibRaw, ni photo JPEG/HEIC/PNG. Fichier laissé intact."
+                return item
+            }
+            if let m = item.metadata,
+               Int64(m.width) * Int64(m.height) > maxPixels {
+                item.error = "Image trop grande (\(m.width)×\(m.height))."
+                item.kind = .unsupported
+                return item
+            }
+            if let data = LibRawBridge.thumbnailJPEG(forPath: url.path) {
+                item.thumbnail = downscaledThumbnail(from: data)
+            }
+        case .unsupported:
+            item.error = "Format non pris en charge. RAW Studio accepte les RAW (DNG, CR2, CR3, NEF, ARW, RAF…) et les photos JPEG, HEIC et PNG."
         }
         return item
     }
 
-    /// Développe avec LibRaw puis applique les réglages fins CoreImage.
+    private static func inspectImage(_ item: inout RawItem) {
+        guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            item.kind = .unsupported
+            item.error = "Photo illisible : le fichier semble corrompu ou dans un format non pris en charge."
+            return
+        }
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        guard width > 0, height > 0 else {
+            item.kind = .unsupported
+            item.error = "Photo illisible : dimensions introuvables."
+            return
+        }
+        guard Int64(width) * Int64(height) <= maxPixels else {
+            item.kind = .unsupported
+            item.error = "Photo trop grande (\(width)×\(height))."
+            return
+        }
+        item.metadata = imageMetadata(props: props, width: width, height: height)
+        item.thumbnail = thumbnail(source: source, maxPixel: thumbnailMaxPixel)
+        if item.thumbnail == nil {
+            item.kind = .unsupported
+            item.error = "Photo illisible : aperçu impossible à décoder."
+        }
+    }
+
+    private static func imageMetadata(props: [CFString: Any], width: Int, height: Int) -> LBRMetadata {
+        let m = LBRMetadata()
+        m.make = ""; m.model = ""; m.lens = ""; m.software = ""
+        m.width = width; m.height = height
+        m.rawWidth = width; m.rawHeight = height
+        m.iso = 0; m.shutter = 0; m.aperture = 0
+        m.focalLength = 0; m.focalLength35 = 0; m.timestamp = 0
+        m.hasGPS = false; m.latitude = 0; m.longitude = 0
+        m.libRawVersion = LibRawBridge.version()
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            m.make = (tiff[kCGImagePropertyTIFFMake] as? String) ?? ""
+            m.model = (tiff[kCGImagePropertyTIFFModel] as? String) ?? ""
+            m.software = (tiff[kCGImagePropertyTIFFSoftware] as? String) ?? ""
+            if let date = tiff[kCGImagePropertyTIFFDateTime] as? String {
+                m.timestamp = parseExifDate(date)
+            }
+        }
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            if let iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber])?.first {
+                m.iso = iso.doubleValue
+            }
+            m.shutter = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue ?? 0
+            m.aperture = (exif[kCGImagePropertyExifFNumber] as? NSNumber)?.doubleValue ?? 0
+            m.focalLength = (exif[kCGImagePropertyExifFocalLength] as? NSNumber)?.doubleValue ?? 0
+            m.focalLength35 = (exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? NSNumber)?.doubleValue ?? 0
+            if let lens = exif[kCGImagePropertyExifLensModel] as? String { m.lens = lens }
+            if m.timestamp == 0, let date = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+                m.timestamp = parseExifDate(date)
+            }
+        }
+        if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+           let lat = (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue,
+           let lon = (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue {
+            m.hasGPS = true
+            m.latitude = (gps[kCGImagePropertyGPSLatitudeRef] as? String) == "S" ? -lat : lat
+            m.longitude = (gps[kCGImagePropertyGPSLongitudeRef] as? String) == "W" ? -lon : lon
+        }
+        return m
+    }
+
+    private static func parseExifDate(_ text: String) -> TimeInterval {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return f.date(from: text)?.timeIntervalSince1970 ?? 0
+    }
+
+    /// Aperçu réduit via ImageIO : ne décode jamais la pleine résolution
+    /// pour une vignette (l'aperçu intégré d'un RAW peut faire 6000 px).
+    static func thumbnail(source: CGImageSource, maxPixel: Int) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    static func downscaledThumbnail(from data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return thumbnail(source: source, maxPixel: thumbnailMaxPixel)
+    }
+
+    // MARK: - Développement
+
+    /// Développe un RAW avec LibRaw, ou une photo normale avec ImageIO,
+    /// puis applique les réglages fins CoreImage. Ne crashe pas sur un
+    /// format inattendu : erreur française à la place.
     static func develop(url: URL, settings: DevelopSettings, halfSize: Bool) throws -> UIImage {
+        switch sniffKind(of: url) {
+        case .image:
+            return try developImage(url: url, settings: settings, halfSize: halfSize)
+        case .raw:
+            return try developRaw(url: url, settings: settings, halfSize: halfSize)
+        case .unsupported:
+            throw frenchError("Format non pris en charge. RAW Studio accepte les RAW et les photos JPEG, HEIC et PNG.")
+        }
+    }
+
+    private static func developImage(url: URL, settings: DevelopSettings, halfSize: Bool) throws -> UIImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            throw frenchError("Photo illisible : le fichier semble corrompu.")
+        }
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        guard width > 0, height > 0, Int64(width) * Int64(height) <= maxPixels else {
+            throw frenchError("Photo trop grande ou dimensions illisibles (\(width)×\(height)).")
+        }
+        // Aperçu borné à 1600 px ; export borné à 10000 px de côté.
+        let maxPixel = halfSize ? previewMaxPixel : 10_000
+        guard let thumb = thumbnail(source: source, maxPixel: maxPixel),
+              let cg = thumb.cgImage else {
+            throw frenchError("Décodage de la photo impossible.")
+        }
+        return apply(settings: settings, to: cg, exposureAndWhiteBalance: true)
+    }
+
+    private static func developRaw(url: URL, settings: DevelopSettings, halfSize: Bool) throws -> UIImage {
         let result = LibRawBridge.decodePath(
             url.path, halfSize: halfSize, exposureEV: settings.exposure,
             temperature: settings.temperature, tint: settings.tint,
             quality: settings.quality, highlightRecovery: settings.highlightRecovery,
             noiseReduction: settings.noiseReduction)
         guard let data = result.rgbData, result.width > 0, result.height > 0 else {
-            throw NSError(domain: "RAWStudio", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: result.errorMessage ?? "Décodage impossible."])
+            throw frenchError(result.errorMessage ?? "Décodage impossible.", code: 1)
         }
         guard let cg = cgImage(rgb: data, width: Int(result.width),
                                height: Int(result.height), colors: Int(result.colors)) else {
-            throw NSError(domain: "RAWStudio", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Image décodée inexploitable."])
+            throw frenchError("Image décodée inexploitable.", code: 2)
         }
-        return apply(settings: settings, to: cg)
+        return apply(settings: settings, to: cg, exposureAndWhiteBalance: false)
     }
 
     static func cgImage(rgb data: Data, width: Int, height: Int, colors: Int) -> CGImage? {
-        guard colors >= 3 else { return nil }
+        guard width > 0, height > 0, colors >= 3, colors <= 4 else { return nil }
+        let pixels = Int64(width) * Int64(height)
+        guard pixels <= maxPixels else { return nil }
+        // Le tampon doit contenir au moins width × height × colors octets,
+        // sinon la boucle lirait hors limites.
+        guard Int64(data.count) >= pixels * Int64(colors) else { return nil }
         let bytesPerRow = width * 4
         var rgba = Data(count: bytesPerRow * height)
         rgba.withUnsafeMutableBytes { dstRaw in
@@ -143,44 +421,64 @@ enum RawEngine {
 
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
-    static func apply(settings s: DevelopSettings, to cg: CGImage) -> UIImage {
+    static func apply(settings s: DevelopSettings, to cg: CGImage,
+                      exposureAndWhiteBalance: Bool = false) -> UIImage {
         var image = CIImage(cgImage: cg)
 
-        if s.contrast != 0 || s.saturation != 0 || s.monochrome {
-            let f = CIFilter(name: "CIColorControls")!
+        // Pour les photos normales, exposition et balance des blancs se
+        // font ici ; pour les RAW, LibRaw les a déjà appliquées.
+        if exposureAndWhiteBalance, s.exposure != 0,
+           let f = CIFilter(name: "CIExposureAdjust") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(s.exposure, forKey: kCIInputEVKey)
+            if let out = f.outputImage { image = out }
+        }
+        if exposureAndWhiteBalance, s.temperature != 0 || s.tint != 0,
+           let f = CIFilter(name: "CITemperatureAndTint") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+            // Température positive = plus chaud ; teinte positive = magenta.
+            f.setValue(CIVector(x: 6500 - s.temperature * 25, y: s.tint * 0.5),
+                       forKey: "inputTargetNeutral")
+            if let out = f.outputImage { image = out }
+        }
+        if s.contrast != 0 || s.saturation != 0 || s.monochrome,
+           let f = CIFilter(name: "CIColorControls") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(1 + s.contrast / 200, forKey: kCIInputContrastKey)
             f.setValue(s.monochrome ? 0 : max(0, 1 + s.saturation / 100), forKey: kCIInputSaturationKey)
             if let out = f.outputImage { image = out }
         }
-        if s.vibrance != 0 && !s.monochrome {
-            let f = CIFilter(name: "CIVibrance")!
+        if s.vibrance != 0 && !s.monochrome,
+           let f = CIFilter(name: "CIVibrance") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(s.vibrance / 100, forKey: "inputAmount")
             if let out = f.outputImage { image = out }
         }
-        if s.highlights != 0 || s.shadows != 0 {
-            let f = CIFilter(name: "CIHighlightShadowAdjust")!
+        if s.highlights != 0 || s.shadows != 0,
+           let f = CIFilter(name: "CIHighlightShadowAdjust") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(1 + s.highlights / 100, forKey: "inputHighlightAmount")
             f.setValue(s.shadows / 100, forKey: "inputShadowAmount")
             if let out = f.outputImage { image = out }
         }
-        if s.sharpness > 0 {
-            let f = CIFilter(name: "CISharpenLuminance")!
+        if s.sharpness > 0,
+           let f = CIFilter(name: "CISharpenLuminance") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(s.sharpness / 100 * 1.2, forKey: kCIInputSharpnessKey)
             if let out = f.outputImage { image = out }
         }
 
         let extent = image.extent
-        if let out = ciContext.createCGImage(image, from: extent) {
-            var ui = UIImage(cgImage: out)
-            ui = crop(ui, ratio: s.cropRatio, insetPercent: s.cropInset)
-            if s.rotation % 4 != 0 { ui = rotate(ui, quarterTurns: s.rotation) }
-            return ui
+        guard extent.width > 0, extent.height > 0,
+              Int64(extent.width) * Int64(extent.height) <= maxPixels,
+              let out = ciContext.createCGImage(image, from: extent) else {
+            return UIImage(cgImage: cg)
         }
-        return UIImage(cgImage: cg)
+        var ui = UIImage(cgImage: out)
+        ui = crop(ui, ratio: s.cropRatio, insetPercent: s.cropInset)
+        if s.rotation % 4 != 0 { ui = rotate(ui, quarterTurns: s.rotation) }
+        return ui
     }
 
     static func crop(_ image: UIImage, ratio: String, insetPercent: Double) -> UIImage {
@@ -211,6 +509,7 @@ enum RawEngine {
     static func rotate(_ image: UIImage, quarterTurns: Int) -> UIImage {
         let turns = ((quarterTurns % 4) + 4) % 4
         guard turns != 0, let cg = image.cgImage else { return image }
+        guard Int64(cg.width) * Int64(cg.height) <= maxPixels else { return image }
         let swap = turns % 2 == 1
         let size = swap ? CGSize(width: cg.height, height: cg.width)
                         : CGSize(width: cg.width, height: cg.height)
@@ -239,19 +538,16 @@ enum RawEngine {
             index += 1
         }
         guard let cg = image.cgImage else {
-            throw NSError(domain: "RAWStudio", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "Image à exporter introuvable."])
+            throw frenchError("Image à exporter introuvable.", code: 3)
         }
         let type: UTType = format == .jpeg ? .jpeg : (format == .tiff ? .tiff : .png)
         guard let destRef = CGImageDestinationCreateWithURL(dest as CFURL, type.identifier as CFString, 1, nil) else {
-            throw NSError(domain: "RAWStudio", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "Création du fichier impossible."])
+            throw frenchError("Création du fichier impossible.", code: 4)
         }
         let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
         CGImageDestinationAddImage(destRef, cg, options as CFDictionary)
         guard CGImageDestinationFinalize(destRef) else {
-            throw NSError(domain: "RAWStudio", code: 5,
-                          userInfo: [NSLocalizedDescriptionKey: "Écriture du fichier impossible."])
+            throw frenchError("Écriture du fichier impossible.", code: 5)
         }
         return dest
     }
