@@ -26,6 +26,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>RAW Studio prend une photo, l'analyse et applique automatiquement les meilleurs réglages. La photo reste dans l'app, l'original n'est jamais écrasé.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>RAW Studio enregistre tes photos développées dans Photos, seulement quand tu le demandes.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

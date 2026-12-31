@@ -4,7 +4,7 @@ import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
-struct DevelopSettings: Codable, Equatable {
+struct DevelopSettings: Codable, Equatable, Hashable {
     var exposure: Double = 0          // EV -3...+3
     var temperature: Double = 0       // -100...+100, 0 = boîtier
     var tint: Double = 0
@@ -21,6 +21,21 @@ struct DevelopSettings: Codable, Equatable {
     var cropInset: Double = 0         // 0...40 %
     var rotation: Int = 0             // quarts de tour
     var monochrome: Bool = false
+    // Réglages fins 1.2 (auto contre-jour et manuel)
+    var clarity: Double = 0           // contraste local, -100...+100
+    var blackPoint: Double = 0        // balance des noirs
+    var whitePoint: Double = 0        // balance des blancs (point blanc)
+    var midtones: Double = 0          // tons moyens
+    var gamma: Double = 0
+    var curve: Double = 0             // courbe en S
+    var hue: Double = 0               // teinte globale, degrés
+    var denoise: Double = 0           // 0...100, photos normales et finition RAW
+    var satRed: Double = 0
+    var satOrange: Double = 0
+    var satYellow: Double = 0
+    var satGreen: Double = 0
+    var satBlue: Double = 0
+    var satMagenta: Double = 0
 
     static let naturel = DevelopSettings()
     static let punchy = DevelopSettings(contrast: 22, saturation: 28, vibrance: 18, sharpness: 35)
@@ -48,6 +63,8 @@ struct RawItem: Identifiable, Hashable {
     var metadata: LBRMetadata?
     var thumbnail: UIImage?
     var error: String?
+    var autoSettings: DevelopSettings?
+    var autoSummary: String?
     var isSupported: Bool { kind != .unsupported && error == nil }
 }
 
@@ -462,6 +479,53 @@ enum RawEngine {
             f.setValue(s.shadows / 100, forKey: "inputShadowAmount")
             if let out = f.outputImage { image = out }
         }
+        // Balance des noirs / des blancs, tons moyens, gamma, courbe en S.
+        if s.blackPoint != 0 || s.whitePoint != 0 || s.midtones != 0
+            || s.gamma != 0 || s.curve != 0,
+           let f = CIFilter(name: "CIToneCurve") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            func pt(_ x: Double, _ y: Double) -> CIVector {
+                CIVector(x: x, y: min(1, max(0, y)))
+            }
+            var y1 = 0.25 - s.blackPoint / 100 * 0.09 - s.curve / 100 * 0.06
+            var y2 = 0.5 + s.midtones / 100 * 0.14 + s.gamma / 100 * 0.10
+            var y3 = 0.75 + s.whitePoint / 100 * 0.07 + s.curve / 100 * 0.06
+            y1 = min(0.45, max(0.02, y1)); y2 = min(0.72, max(0.28, y2)); y3 = min(0.98, max(0.55, y3))
+            if y2 < y1 + 0.05 { y2 = y1 + 0.05 }
+            if y3 < y2 + 0.05 { y3 = y2 + 0.05 }
+            f.setValue(pt(0, 0), forKey: "inputPoint0")
+            f.setValue(pt(0.25, y1), forKey: "inputPoint1")
+            f.setValue(pt(0.5, y2), forKey: "inputPoint2")
+            f.setValue(pt(0.75, y3), forKey: "inputPoint3")
+            f.setValue(pt(1, 1), forKey: "inputPoint4")
+            if let out = f.outputImage { image = out }
+        }
+        // Teinte globale.
+        if s.hue != 0, let f = CIFilter(name: "CIHueAdjust") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(s.hue * Double.pi / 180, forKey: "inputAngle")
+            if let out = f.outputImage { image = out }
+        }
+        // Saturation par couleur (rouge, orange, jaune, vert, bleu, magenta).
+        if !s.monochrome,
+           s.satRed != 0 || s.satOrange != 0 || s.satYellow != 0
+            || s.satGreen != 0 || s.satBlue != 0 || s.satMagenta != 0 {
+            image = hslSaturation(image, settings: s)
+        }
+        // Réduction du bruit (finition, après les tons).
+        if s.denoise > 0, let f = CIFilter(name: "CINoiseReduction") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(s.denoise / 100 * 0.09, forKey: "inputNoiseLevel")
+            f.setValue(0.45, forKey: "inputSharpness")
+            if let out = f.outputImage { image = out }
+        }
+        // Clarté : contraste local qui fait « piquer » le contre-jour.
+        if s.clarity != 0, let f = CIFilter(name: "CIUnsharpMask") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(9.0, forKey: kCIInputRadiusKey)
+            f.setValue(s.clarity / 100 * 0.85, forKey: kCIInputIntensityKey)
+            if let out = f.outputImage { image = out }
+        }
         if s.sharpness > 0,
            let f = CIFilter(name: "CISharpenLuminance") {
             f.setValue(image, forKey: kCIInputImageKey)
@@ -479,6 +543,60 @@ enum RawEngine {
         ui = crop(ui, ratio: s.cropRatio, insetPercent: s.cropInset)
         if s.rotation % 4 != 0 { ui = rotate(ui, quarterTurns: s.rotation) }
         return ui
+    }
+
+
+    private static var hslCacheKey = ""
+    private static var hslCacheData = Data()
+
+    /// Saturation par famille de couleur via un cube couleur CoreImage.
+    static func hslSaturation(_ image: CIImage, settings s: DevelopSettings) -> CIImage {
+        let adjs = [s.satRed, s.satOrange, s.satYellow, s.satGreen, s.satBlue, s.satMagenta]
+        let key = adjs.map { String(format: "%.1f", $0) }.joined(separator: ",")
+        let dimension = 24
+        if key != hslCacheKey {
+            let centers: [Double] = [0, 30, 60, 120, 240, 300]
+            var cube = [Float]()
+            cube.reserveCapacity(dimension * dimension * dimension * 4)
+            for bi in 0..<dimension {
+                for gi in 0..<dimension {
+                    for ri in 0..<dimension {
+                        var r = Double(ri) / Double(dimension - 1)
+                        var g = Double(gi) / Double(dimension - 1)
+                        var b = Double(bi) / Double(dimension - 1)
+                        let mx = max(r, g, b), mn = min(r, g, b)
+                        if mx > mn, mx > 0 {
+                            var hue = 0.0
+                            if mx == r { hue = 60 * ((g - b) / (mx - mn)).truncatingRemainder(dividingBy: 6) }
+                            else if mx == g { hue = 60 * ((b - r) / (mx - mn) + 2) }
+                            else { hue = 60 * ((r - g) / (mx - mn) + 4) }
+                            if hue < 0 { hue += 360 }
+                            var factor = 1.0
+                            for (idx, center) in centers.enumerated() {
+                                var d = abs(hue - center); d = min(d, 360 - d)
+                                let weight = max(0, 1 - d / 55)
+                                factor += weight * adjs[idx] / 100
+                            }
+                            factor = min(2.2, max(0, factor))
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                            r = min(1, max(0, lum + (r - lum) * factor))
+                            g = min(1, max(0, lum + (g - lum) * factor))
+                            b = min(1, max(0, lum + (b - lum) * factor))
+                        }
+                        cube.append(Float(r)); cube.append(Float(g))
+                        cube.append(Float(b)); cube.append(1)
+                    }
+                }
+            }
+            hslCacheData = cube.withUnsafeBufferPointer { Data(buffer: $0) }
+            hslCacheKey = key
+        }
+        guard let f = CIFilter(name: "CIColorCubeWithColorSpace") else { return image }
+        f.setValue(image, forKey: kCIInputImageKey)
+        f.setValue(dimension, forKey: "inputCubeDimension")
+        f.setValue(hslCacheData, forKey: "inputCubeData")
+        f.setValue(CGColorSpaceCreateDeviceRGB(), forKey: "inputColorSpace")
+        return f.outputImage ?? image
     }
 
     static func crop(_ image: UIImage, ratio: String, insetPercent: Double) -> UIImage {

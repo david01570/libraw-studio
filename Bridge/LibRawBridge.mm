@@ -228,10 +228,21 @@ static LBRMetadata *LBRMetadataFrom(LibRaw &raw) {
       p.use_auto_wb = 0;
       double t = MAX(-100.0, MIN(100.0, temperature)) / 100.0;
       double g = MAX(-100.0, MIN(100.0, tint)) / 100.0;
-      p.user_mul[0] = (float)(2.0 * (1.0 + 0.45 * t));
-      p.user_mul[1] = (float)(1.0 - 0.18 * g);
-      p.user_mul[2] = (float)(1.6 * (1.0 - 0.45 * t));
-      p.user_mul[3] = p.user_mul[1];
+      // Partir de la balance des blancs du boîtier (cam_mul) et la
+      // corriger en douceur : un petit réglage auto ne doit pas tout
+      // décaler comme le faisaient des multiplicateurs fixes.
+      float baseR = raw.imgdata.color.cam_mul[0];
+      float baseG = raw.imgdata.color.cam_mul[1];
+      float baseB = raw.imgdata.color.cam_mul[2];
+      float baseG2 = raw.imgdata.color.cam_mul[3];
+      if (!(baseR > 0.1f && baseR < 20.0f)) baseR = 2.0f;
+      if (!(baseG > 0.1f && baseG < 20.0f)) baseG = 1.0f;
+      if (!(baseB > 0.1f && baseB < 20.0f)) baseB = 1.6f;
+      if (!(baseG2 > 0.1f && baseG2 < 20.0f)) baseG2 = baseG;
+      p.user_mul[0] = (float)(baseR * (1.0 + 0.35 * t));
+      p.user_mul[1] = (float)(baseG * (1.0 - 0.15 * g));
+      p.user_mul[2] = (float)(baseB * (1.0 - 0.35 * t));
+      p.user_mul[3] = (float)(baseG2 * (1.0 - 0.15 * g));
     }
 
     rc = raw.unpack();

@@ -14,11 +14,19 @@ struct EditorView: View {
     @State private var showShare = false
     @State private var exportFormat: RawEngine.ExportFormat = .jpeg
     @State private var renderTask: Task<Void, Never>?
+    @State private var analysis: PhotoAnalysis?
+    @State private var autoStep: String?
+    @State private var autoProgress: Double = 0
+    @State private var autoRunning = false
+    @State private var batchAuto = true
+    @State private var busyText = "Développement…"
+    @AppStorage("autoOnImport") private var autoOnImport = true
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 previewArea
+                autoSection
                 presets
                 adjustments
                 cropSection
@@ -34,8 +42,17 @@ struct EditorView: View {
                 Button(showBefore ? "Après" : "Avant") { showBefore.toggle() }
             }
         }
-        .overlay { if busy { ProgressView("Développement…").padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
-        .task { await render() }
+        .overlay { if busy { ProgressView(busyText).padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
+        .task {
+            if let auto = item.autoSettings {
+                settings = auto
+                await render()
+            } else if autoOnImport, item.isSupported {
+                await runAuto()
+            } else {
+                await render()
+            }
+        }
         .onChange(of: settings) { _, _ in scheduleRender() }
         .sheet(isPresented: $showShare) { ShareSheet(urls: shareURLs) }
         .alert("RAW Studio", isPresented: Binding(get: { message != nil },
@@ -69,6 +86,106 @@ struct EditorView: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+
+
+    private var autoSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Auto contre-jour").font(.headline)
+                Spacer()
+                if let analysis {
+                    Text(analysis.diagnostic).font(.caption)
+                        .foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                }
+            }
+            if autoRunning {
+                ProgressView(value: autoProgress)
+                Text(autoStep ?? "Analyse de la photo…")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Button { Task { await runAuto() } } label: {
+                Label("Analyser et appliquer les meilleurs réglages, un par un",
+                      systemImage: "wand.and.stars")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(autoRunning || !item.isSupported)
+            Toggle("Appliquer automatiquement à l'import et à la prise de photo",
+                   isOn: $autoOnImport)
+                .font(.callout)
+            Text("L'app analyse histogramme, contre-jour, hautes lumières, ombres, balance des blancs, bruit et netteté, puis applique chaque réglage fin un par un. Les curseurs restent modifiables ensuite, avant/après en haut à droite.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// Analyse puis application réglage par réglage, visible étape par étape.
+    private func runAuto() async {
+        guard item.isSupported, !autoRunning else { return }
+        autoRunning = true
+        autoProgress = 0.03
+        autoStep = "Analyse de la photo : histogramme, contre-jour, hautes lumières, ombres…"
+        let url = item.url
+        let base = settings
+        let iso = item.metadata?.iso ?? 0
+        let result = await Task.detached(priority: .userInitiated) {
+            try? AutoEngine.analyzeAndSettings(url: url, base: base, iso: iso)
+        }.value
+        guard let (found, target) = result else {
+            autoRunning = false
+            autoStep = nil
+            message = "Analyse automatique impossible sur cette photo."
+            await render()
+            return
+        }
+        analysis = found
+        autoStep = found.diagnostic
+        autoProgress = 0.12
+        try? await Task.sleep(nanoseconds: 450_000_000)
+
+        // Application un par un, aux petits oignons : chaque réglage se
+        // pose, l'aperçu se met à jour, puis on passe au suivant.
+        let steps: [(String, (inout DevelopSettings) -> Void)] = [
+            ("Exposition", { $0.exposure = target.exposure }),
+            ("Récupération des hautes lumières", { $0.highlights = target.highlights; $0.highlightRecovery = true }),
+            ("Débouchage des ombres", { $0.shadows = target.shadows }),
+            ("Balance des blancs : température", { $0.temperature = target.temperature }),
+            ("Balance des blancs : teinte", { $0.tint = target.tint }),
+            ("Balance des noirs", { $0.blackPoint = target.blackPoint }),
+            ("Balance des blancs : point blanc", { $0.whitePoint = target.whitePoint }),
+            ("Tons moyens", { $0.midtones = target.midtones }),
+            ("Gamma", { $0.gamma = target.gamma }),
+            ("Courbe", { $0.curve = target.curve }),
+            ("Contraste", { $0.contrast = target.contrast }),
+            ("Clarté, ça pique", { $0.clarity = target.clarity }),
+            ("Vibrance", { $0.vibrance = target.vibrance }),
+            ("Saturation", { $0.saturation = target.saturation }),
+            ("Saturation par couleur", {
+                $0.satRed = target.satRed; $0.satOrange = target.satOrange
+                $0.satYellow = target.satYellow; $0.satGreen = target.satGreen
+                $0.satBlue = target.satBlue; $0.satMagenta = target.satMagenta
+                $0.hue = target.hue
+            }),
+            ("Réduction du bruit", { $0.denoise = target.denoise; $0.noiseReduction = target.noiseReduction }),
+            ("Netteté", { $0.sharpness = target.sharpness; $0.quality = target.quality })
+        ]
+        for (index, step) in steps.enumerated() {
+            autoStep = "Réglage \(index + 1)/\(steps.count) : \(step.0)…"
+            var next = settings
+            step.1(&next)
+            settings = next
+            autoProgress = 0.12 + 0.88 * Double(index + 1) / Double(steps.count)
+            await render()
+            try? await Task.sleep(nanoseconds: 160_000_000)
+        }
+        autoStep = "Terminé : \(found.diagnostic). Curseurs modifiables ci-dessous."
+        autoProgress = 1
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        autoRunning = false
+        autoStep = nil
+        autoProgress = 0
     }
 
     private var presets: some View {
@@ -120,6 +237,23 @@ struct EditorView: View {
             slider("Hautes lumières", value: $settings.highlights, range: -100...100)
             slider("Ombres", value: $settings.shadows, range: -100...100)
             slider("Netteté", value: $settings.sharpness, range: 0...100)
+            slider("Clarté (contraste local)", value: $settings.clarity, range: -100...100)
+            slider("Balance des noirs", value: $settings.blackPoint, range: -100...100)
+            slider("Point blanc", value: $settings.whitePoint, range: -100...100)
+            slider("Tons moyens", value: $settings.midtones, range: -100...100)
+            slider("Gamma", value: $settings.gamma, range: -100...100)
+            slider("Courbe", value: $settings.curve, range: -100...100)
+            slider("Teinte globale", value: $settings.hue, range: -180...180)
+            slider("Réduction du bruit (finition)", value: $settings.denoise, range: 0...100)
+            DisclosureGroup("Saturation par couleur") {
+                slider("Rouge", value: $settings.satRed, range: -100...100)
+                slider("Orange", value: $settings.satOrange, range: -100...100)
+                slider("Jaune", value: $settings.satYellow, range: -100...100)
+                slider("Vert", value: $settings.satGreen, range: -100...100)
+                slider("Bleu", value: $settings.satBlue, range: -100...100)
+                slider("Magenta", value: $settings.satMagenta, range: -100...100)
+            }
+            .font(.callout)
             Toggle("Noir et blanc", isOn: $settings.monochrome)
             if item.kind == .raw {
                 Toggle("Récupération des hautes lumières", isOn: $settings.highlightRecovery)
@@ -212,8 +346,10 @@ struct EditorView: View {
             }
             .buttonStyle(.bordered)
             if allItems.count > 1 {
+                Toggle("Auto par photo dans le lot (analyse un par un)", isOn: $batchAuto)
+                    .font(.callout)
                 Button { exportBatch() } label: {
-                    Label("Exporter le lot (\(allItems.count) fichiers, mêmes réglages)",
+                    Label("Exporter le lot (\(allItems.count) fichiers)",
                           systemImage: "square.stack.3d.up")
                         .frame(maxWidth: .infinity)
                 }
@@ -284,20 +420,38 @@ struct EditorView: View {
 
     private func exportBatch() {
         busy = true
-        let targets = allItems, current = settings, format = exportFormat
-        Task.detached(priority: .userInitiated) {
+        busyText = "Export du lot…"
+        let targets = allItems, current = settings, format = exportFormat, auto = batchAuto
+        Task { @MainActor in
             var done: [URL] = []
             var failures: [String] = []
-            for target in targets {
-                do {
-                    let image = try RawEngine.develop(url: target.url, settings: current, halfSize: false)
-                    done.append(try RawEngine.export(image: image, sourceName: target.name, format: format))
-                } catch {
-                    failures.append("\(target.name) : \(error.localizedDescription)")
+            for (index, target) in targets.enumerated() {
+                busyText = auto
+                    ? "Photo \(index + 1)/\(targets.count) : analyse et réglages auto…"
+                    : "Photo \(index + 1)/\(targets.count) : export…"
+                let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                    do {
+                        var use = current
+                        if auto, target.isSupported {
+                            if let saved = target.autoSettings {
+                                use = saved
+                            } else if let (_, autoSettings) = try? AutoEngine.analyzeAndSettings(
+                                url: target.url, base: current, iso: target.metadata?.iso ?? 0) {
+                                use = autoSettings
+                            }
+                        }
+                        let image = try RawEngine.develop(url: target.url, settings: use, halfSize: false)
+                        return .success(try RawEngine.export(image: image, sourceName: target.name, format: format))
+                    } catch { return .failure(error) }
+                }.value
+                switch outcome {
+                case .success(let url): done.append(url)
+                case .failure(let error): failures.append("\(target.name) : \(error.localizedDescription)")
                 }
             }
-            await MainActor.run {
-                busy = false
+            busy = false
+            busyText = "Développement…"
+            if true {
                 if done.isEmpty {
                     message = failures.joined(separator: "\n")
                 } else {
