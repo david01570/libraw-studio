@@ -1,0 +1,50 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch LibRaw 0.22.3
+        run: |
+          mkdir -p Vendor
+          git clone --depth 1 --branch 0.22.3 https://github.com/LibRaw/LibRaw.git Vendor/LibRaw
+          ls Vendor/LibRaw/src | head
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Archive unsigned
+        run: |
+          xcodebuild archive \
+            -project LibRawStudio.xcodeproj \
+            -scheme LibRawStudio \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/LibRawStudio.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            ONLY_ACTIVE_ARCH=NO
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/LibRawStudio.xcarchive/Products/Applications/LibRawStudio.app Payload/
+          zip -qry RAWStudio-1.0-NON-SIGNE.ipa Payload
+          ls -lh RAWStudio-1.0-NON-SIGNE.ipa
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RAWStudio-1.0-NON-SIGNE
+          path: RAWStudio-1.0-NON-SIGNE.ipa
+          retention-days: 30
