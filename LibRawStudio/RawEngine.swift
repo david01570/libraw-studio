@@ -57,6 +57,12 @@ struct DevelopSettings: Codable, Equatable, Hashable {
     var sharpenMasking: Double = 0    // 0...100, protège les zones unies
     var grain: Double = 0             // 0...100, si adapté
     var straighten: Double = 0        // redressement horizon, degrés -10...+10
+    // Halo du soleil 1.4 : intensité manuelle/auto et géométrie détectée.
+    var sunHalo: Double = 0           // 0...100, réduction du halo
+    var sunCenterX: Double = 0.5      // 0...1, origine bas-gauche CoreImage
+    var sunCenterY: Double = 0.65
+    var sunRadius: Double = 0.045     // rayon du disque, fraction du petit côté
+    var sunHaloRadius: Double = 0.24  // rayon de la couronne, fraction du petit côté
 
     static let naturel = DevelopSettings()
     static let punchy = DevelopSettings(contrast: 22, saturation: 28, vibrance: 18, sharpness: 35)
@@ -543,6 +549,13 @@ enum RawEngine {
             f.setValue(s.shadows / 100, forKey: "inputShadowAmount")
             if let out = f.outputImage { image = out }
         }
+        // Halo du soleil : compression locale et douce du disque et de la
+        // couronne, seulement dans les hautes lumières autour du soleil
+        // détecté, pour récupérer le ciel sans assombrir un sujet en
+        // contre-jour ni créer de frange.
+        if s.sunHalo > 0 {
+            image = sunHaloReduction(image, settings: s)
+        }
         // Balance des noirs / des blancs, tons moyens, gamma, courbe en S.
         if s.blackPoint != 0 || s.whitePoint != 0 || s.midtones != 0
             || s.gamma != 0 || s.curve != 0,
@@ -647,6 +660,144 @@ enum RawEngine {
         return ui
     }
 
+
+    /// Réduit le halo lumineux du soleil par trois masques radiaux très
+    /// progressifs (disque, couronne, voile large), chacun limité aux
+    /// pixels déjà lumineux. Le sujet sombre devant le soleil est donc
+    /// protégé, et les transitions floues évitent les artefacts.
+    static func sunHaloReduction(_ image: CIImage, settings s: DevelopSettings) -> CIImage {
+        let extent = image.extent
+        guard extent.width > 8, extent.height > 8 else { return image }
+        let amount = min(1, max(0, s.sunHalo / 100))
+        let shortSide = min(extent.width, extent.height)
+        let center = CIVector(x: extent.minX + min(1, max(0, s.sunCenterX)) * extent.width,
+                              y: extent.minY + min(1, max(0, s.sunCenterY)) * extent.height)
+        let coreRadius = max(6, shortSide * CGFloat(min(0.20, max(0.012, s.sunRadius))))
+        let haloRadius = max(coreRadius * 2.2,
+                             shortSide * CGFloat(min(0.55, max(0.08, s.sunHaloRadius))))
+
+        // Masque des hautes lumières : noir sous 55 % de luminance,
+        // blanc dans le disque cramé, transition douce et floutée.
+        var highlightMask = image
+        if let mono = CIFilter(name: "CIColorControls") {
+            mono.setValue(highlightMask, forKey: kCIInputImageKey)
+            mono.setValue(0, forKey: kCIInputSaturationKey)
+            mono.setValue(1, forKey: kCIInputContrastKey)
+            if let out = mono.outputImage { highlightMask = out }
+        }
+        if let curve = CIFilter(name: "CIToneCurve") {
+            curve.setValue(highlightMask, forKey: kCIInputImageKey)
+            curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
+            curve.setValue(CIVector(x: 0.48, y: 0.02), forKey: "inputPoint1")
+            curve.setValue(CIVector(x: 0.72, y: 0.42), forKey: "inputPoint2")
+            curve.setValue(CIVector(x: 0.90, y: 0.88), forKey: "inputPoint3")
+            curve.setValue(CIVector(x: 1, y: 1), forKey: "inputPoint4")
+            if let out = curve.outputImage { highlightMask = out }
+        }
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(highlightMask, forKey: kCIInputImageKey)
+            blur.setValue(max(2, shortSide * 0.006), forKey: kCIInputRadiusKey)
+            if let out = blur.outputImage { highlightMask = out.cropped(to: extent) }
+        }
+
+        func radialMask(inner: CGFloat, outer: CGFloat, strength: Double) -> CIImage? {
+            guard let gradient = CIFilter(name: "CIRadialGradient") else { return nil }
+            gradient.setValue(center, forKey: kCIInputCenterKey)
+            gradient.setValue(inner, forKey: "inputRadius0")
+            gradient.setValue(max(inner + 1, outer), forKey: "inputRadius1")
+            gradient.setValue(CIColor(red: 1, green: 1, blue: 1, alpha: 1), forKey: "inputColor0")
+            gradient.setValue(CIColor(red: 0, green: 0, blue: 0, alpha: 1), forKey: "inputColor1")
+            guard var mask = gradient.outputImage?.cropped(to: extent) else { return nil }
+            if let multiply = CIFilter(name: "CIMultiplyCompositing") {
+                multiply.setValue(mask, forKey: kCIInputImageKey)
+                multiply.setValue(highlightMask, forKey: kCIInputBackgroundImageKey)
+                if let out = multiply.outputImage { mask = out.cropped(to: extent) }
+            }
+            if let scale = CIFilter(name: "CIColorMatrix") {
+                let k = CGFloat(min(1, max(0, strength)))
+                scale.setValue(mask, forKey: kCIInputImageKey)
+                scale.setValue(CIVector(x: k, y: 0, z: 0, w: 0), forKey: "inputRVector")
+                scale.setValue(CIVector(x: 0, y: k, z: 0, w: 0), forKey: "inputGVector")
+                scale.setValue(CIVector(x: 0, y: 0, z: k, w: 0), forKey: "inputBVector")
+                scale.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                if let out = scale.outputImage { mask = out.cropped(to: extent) }
+            }
+            return mask
+        }
+
+        func corrected(_ source: CIImage, exposure: Double, highlight: Double,
+                       saturation: Double, contrast: Double, cooling: Double) -> CIImage {
+            var out = source
+            if let f = CIFilter(name: "CIHighlightShadowAdjust") {
+                f.setValue(out, forKey: kCIInputImageKey)
+                f.setValue(highlight, forKey: "inputHighlightAmount")
+                f.setValue(0, forKey: "inputShadowAmount")
+                if let next = f.outputImage { out = next }
+            }
+            if let f = CIFilter(name: "CIExposureAdjust") {
+                f.setValue(out, forKey: kCIInputImageKey)
+                f.setValue(exposure, forKey: kCIInputEVKey)
+                if let next = f.outputImage { out = next }
+            }
+            if !s.monochrome, cooling != 0, let f = CIFilter(name: "CITemperatureAndTint") {
+                f.setValue(out, forKey: kCIInputImageKey)
+                f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+                // Cible plus froide : calme la couronne jaune/blanche et
+                // laisse revenir le bleu du ciel.
+                f.setValue(CIVector(x: 6500 + cooling, y: -4), forKey: "inputTargetNeutral")
+                if let next = f.outputImage { out = next }
+            }
+            if let f = CIFilter(name: "CIColorControls") {
+                f.setValue(out, forKey: kCIInputImageKey)
+                f.setValue(contrast, forKey: kCIInputContrastKey)
+                f.setValue(s.monochrome ? 0 : saturation, forKey: kCIInputSaturationKey)
+                f.setValue(-0.015 * amount, forKey: kCIInputBrightnessKey)
+                if let next = f.outputImage { out = next }
+            }
+            return out.cropped(to: extent)
+        }
+
+        func blend(_ base: CIImage, corrected: CIImage, mask: CIImage?) -> CIImage {
+            guard let mask, let f = CIFilter(name: "CIBlendWithMask") else { return base }
+            f.setValue(corrected, forKey: kCIInputImageKey)
+            f.setValue(base, forKey: kCIInputBackgroundImageKey)
+            f.setValue(mask, forKey: kCIInputMaskImageKey)
+            return f.outputImage?.cropped(to: extent) ?? base
+        }
+
+        var result = image
+        // 1. Voile large et reflets parasites : déhaze local très doux.
+        result = blend(result,
+                       corrected: corrected(result, exposure: -0.28 * amount,
+                                            highlight: 1 - 0.28 * amount,
+                                            saturation: 1 + 0.22 * amount,
+                                            contrast: 1 + 0.10 * amount,
+                                            cooling: 420 * amount),
+                       mask: radialMask(inner: haloRadius * 0.55,
+                                        outer: haloRadius * 1.85,
+                                        strength: 0.42 * amount))
+        // 2. Couronne : atténuation principale et récupération du ciel.
+        result = blend(result,
+                       corrected: corrected(result, exposure: -0.78 * amount,
+                                            highlight: 1 - 0.58 * amount,
+                                            saturation: 1 + 0.38 * amount,
+                                            contrast: 1 + 0.13 * amount,
+                                            cooling: 760 * amount),
+                       mask: radialMask(inner: coreRadius * 0.75,
+                                        outer: haloRadius,
+                                        strength: 0.88 * amount))
+        // 3. Disque solaire : compression douce, sans bord dur.
+        result = blend(result,
+                       corrected: corrected(result, exposure: -1.05 * amount,
+                                            highlight: 1 - 0.68 * amount,
+                                            saturation: 1 + 0.16 * amount,
+                                            contrast: 1 + 0.06 * amount,
+                                            cooling: 260 * amount),
+                       mask: radialMask(inner: coreRadius * 0.25,
+                                        outer: coreRadius * 1.85,
+                                        strength: 0.72 * amount))
+        return result
+    }
 
     private static var cubeCacheKey = ""
     private static var cubeCacheData = Data()

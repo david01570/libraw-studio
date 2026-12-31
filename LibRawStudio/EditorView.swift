@@ -147,7 +147,7 @@ struct EditorView: View {
             Toggle("Appliquer automatiquement à l'import et à la prise de photo",
                    isOn: $autoOnImport)
                 .font(.callout)
-            Text("Comme un professionnel : objectif, distorsion, vignettage, aberration chromatique, exposition, hautes lumières, ombres, balances, courbes RVB, contraste, clarté, texture, déhaze, HSL par couleur, bruit luminance et couleur, netteté masquée, grain, horizon et recadrage, calculés depuis l'analyse et appliqués un par un. Valeurs affichées, curseurs modifiables, avant/après en haut à droite.")
+            Text("Comme un professionnel : objectif, distorsion, vignettage, aberration chromatique, exposition, hautes lumières, halo du soleil, ombres, balances, courbes RVB, contraste, clarté, texture, déhaze, HSL par couleur, bruit luminance et couleur, netteté masquée, grain, horizon et recadrage, calculés depuis l'analyse et appliqués un par un. Valeurs affichées, curseurs modifiables, avant/après en haut à droite.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding()
@@ -159,7 +159,7 @@ struct EditorView: View {
         guard item.isSupported, !autoRunning else { return }
         autoRunning = true
         autoProgress = 0.03
-        autoStep = "Analyse de la photo : histogramme, contre-jour, hautes lumières, ombres…"
+        autoStep = "Analyse de la photo : histogramme, contre-jour, soleil et halo, hautes lumières, ombres…"
         let url = item.url
         let base = settings
         let iso = item.metadata?.iso ?? 0
@@ -201,6 +201,12 @@ struct EditorView: View {
              { $0.exposure = target.exposure }),
             ("Récupération des hautes lumières", "\(Int(found.clippedHighlights * 100)) % cramées → \(v(target.highlights))",
              { $0.highlights = target.highlights; $0.highlightRecovery = true }),
+            ("Halo du soleil", found.sunDetected
+                ? "soleil détecté, couronne \(Int(found.sunHaloScore * 100)) % → réduction locale \(v(target.sunHalo)), ciel récupéré"
+                : "aucun halo net détecté → 0, curseur manuel disponible",
+             { $0.sunHalo = target.sunHalo; $0.sunCenterX = target.sunCenterX
+               $0.sunCenterY = target.sunCenterY; $0.sunRadius = target.sunRadius
+               $0.sunHaloRadius = target.sunHaloRadius }),
             ("Débouchage des ombres", "\(Int(found.clippedShadows * 100)) % bouchées → \(v(target.shadows))",
              { $0.shadows = target.shadows }),
             ("Balance des blancs : température", "dominante mesurée sur les neutres → \(v(target.temperature))",
@@ -334,6 +340,7 @@ struct EditorView: View {
             slider("Saturation", value: $settings.saturation, range: -100...100)
             slider("Vibrance", value: $settings.vibrance, range: -100...100)
             slider("Hautes lumières", value: $settings.highlights, range: -100...100)
+            slider("Halo du soleil", value: $settings.sunHalo, range: 0...100)
             slider("Ombres", value: $settings.shadows, range: -100...100)
             slider("Netteté", value: $settings.sharpness, range: 0...100)
             slider("Clarté (contraste local)", value: $settings.clarity, range: -100...100)

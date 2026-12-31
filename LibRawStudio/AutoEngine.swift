@@ -31,6 +31,14 @@ struct PhotoAnalysis: Equatable {
     var tiltConfidence: Double = 0
     var hueLuminances: [Double] = [0, 0, 0, 0, 0, 0]
     var skinWeight: Double = 0        // tons chair probables (orange)
+    // Soleil et halo 1.4
+    var sunDetected: Bool = false
+    var sunConfidence: Double = 0     // 0...1
+    var sunHaloScore: Double = 0      // force de la couronne lumineuse
+    var sunCenterX: Double = 0.5      // 0...1, origine bas-gauche
+    var sunCenterY: Double = 0.65
+    var sunRadius: Double = 0.045     // fraction du petit côté
+    var sunHaloRadius: Double = 0.24
 
     var diagnostic: String {
         var parts: [String] = []
@@ -38,6 +46,9 @@ struct PhotoAnalysis: Equatable {
             parts.append("Contre-jour marqué")
         } else if backlightScore > 0.22 {
             parts.append("Contre-jour léger")
+        }
+        if sunDetected {
+            parts.append("halo du soleil détecté")
         }
         if clippedHighlights > 0.04 {
             parts.append("hautes lumières cramées (\(Int(clippedHighlights * 100)) %)")
@@ -86,6 +97,10 @@ enum AutoEngine {
         var a = PhotoAnalysis()
         var luminances: [Double] = []
         luminances.reserveCapacity(w * h)
+        var lumGrid: [Double] = []
+        var satGrid: [Double] = []
+        var warmGrid: [Double] = []
+        lumGrid.reserveCapacity(w * h); satGrid.reserveCapacity(w * h); warmGrid.reserveCapacity(w * h)
         var sumL = 0.0, sumSat = 0.0
         var clipHigh = 0, clipLow = 0
         var centerSum = 0.0, centerCount = 0
@@ -111,6 +126,7 @@ enum AutoEngine {
                 if lum < 0.015 { clipLow += 1 }
                 let mx = max(r, g, b), mn = min(r, g, b)
                 let sat = mx > 0 ? (mx - mn) / mx : 0
+                lumGrid.append(lum); satGrid.append(sat); warmGrid.append(r - b)
                 sumSat += sat
                 // Centre (sujet probable) contre bords (fond, ciel).
                 let fx = Double(x) / Double(w), fy = Double(y) / Double(h)
@@ -184,6 +200,107 @@ enum AutoEngine {
                                  + min(0.35, a.clippedHighlights * 3)
                                  + min(0.2, a.clippedShadows * 1.2), 0, 1)
 
+        // Soleil et halo : disque quasi cramé, compact, entouré d'une
+        // couronne dont la luminance retombe progressivement avec la
+        // distance. Ces trois signes ensemble évitent de confondre le
+        // soleil avec un ciel blanc, une fenêtre ou un reflet isolé.
+        if let maxLum = luminances.last, maxLum > 0.94 {
+            let threshold = max(0.94, maxLum - 0.04)
+            var coreCount = 0
+            var weightedX = 0.0, weightedY = 0.0, weightSum = 0.0, warmSum = 0.0, satSum = 0.0
+            var minX = w, maxX = -1, minY = h, maxY = -1
+            var brightestIndex = 0
+            for idx in lumGrid.indices {
+                if lumGrid[idx] > lumGrid[brightestIndex] { brightestIndex = idx }
+                guard lumGrid[idx] >= threshold else { continue }
+                let x = idx % w, y = idx / w
+                let weight = pow(max(0.001, lumGrid[idx] - 0.88), 3)
+                coreCount += 1
+                weightedX += Double(x) * weight
+                weightedY += Double(y) * weight
+                weightSum += weight
+                warmSum += warmGrid[idx]; satSum += satGrid[idx]
+                minX = min(minX, x); maxX = max(maxX, x)
+                minY = min(minY, y); maxY = max(maxY, y)
+            }
+            if coreCount >= 3, weightSum > 0, maxX >= minX, maxY >= minY {
+                let cx = weightedX / weightSum
+                let cy = weightedY / weightSum
+                let shortSide = Double(min(w, h))
+                let areaFraction = Double(coreCount) / count
+                let boxW = Double(maxX - minX + 1)
+                let boxH = Double(maxY - minY + 1)
+                let compactness = Double(coreCount) / max(1, boxW * boxH)
+                let aspect = max(boxW, boxH) / max(1, min(boxW, boxH))
+                let warmCore = warmSum / Double(coreCount)
+
+                // Profil radial : couronne proche contre ciel lointain.
+                let bounds: [Double] = [0, 0.03, 0.06, 0.10, 0.16, 0.25, 0.38, 0.58]
+                var binLum = [Double](repeating: 0, count: bounds.count - 1)
+                var binCount = [Double](repeating: 0, count: bounds.count - 1)
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let dx = (Double(x) - cx) / shortSide
+                        let dy = (Double(y) - cy) / shortSide
+                        let dist = sqrt(dx * dx + dy * dy)
+                        for bin in 0..<(bounds.count - 1)
+                        where dist >= bounds[bin] && dist < bounds[bin + 1] {
+                            binLum[bin] += lumGrid[y * w + x]
+                            binCount[bin] += 1
+                            break
+                        }
+                    }
+                }
+                let profile = (0..<binLum.count).map {
+                    binCount[$0] > 0 ? binLum[$0] / binCount[$0] : 0
+                }
+                let near = max(profile[1], profile[2])
+                let farValues = [profile[4], profile[5], profile[6]].filter { $0 > 0 }
+                let far = farValues.isEmpty ? a.medianLuminance
+                    : farValues.reduce(0, +) / Double(farValues.count)
+                let falloff = max(0, near - far)
+                a.sunHaloScore = clamp((falloff - 0.035) * 2.7
+                                       + min(0.22, a.clippedHighlights * 1.4), 0, 1)
+
+                let peakScore = clamp((maxLum - 0.94) / 0.06, 0, 1)
+                let areaScore = areaFraction < 0.0002 ? areaFraction / 0.0002 * 0.6
+                    : areaFraction <= 0.05 ? 1
+                    : clamp(1 - (areaFraction - 0.05) / 0.09, 0, 1)
+                let compactScore = clamp((compactness - 0.16) / 0.55, 0, 1)
+                let aspectScore = clamp((3.2 - aspect) / 2.2, 0, 1)
+                let falloffScore = clamp((falloff - 0.025) / 0.28, 0, 1)
+                let coreSaturation = satSum / Double(coreCount)
+                let colorScore = clamp(1 - abs(warmCore - 0.07) * 1.7 - max(0, coreSaturation - 0.38) * 0.8, 0, 1)
+                a.sunConfidence = peakScore * 0.22 + areaScore * 0.18
+                    + compactScore * 0.18 + aspectScore * 0.12
+                    + falloffScore * 0.22 + colorScore * 0.08
+                a.sunDetected = a.sunConfidence >= 0.46
+                    && a.sunHaloScore >= 0.16
+                    && maxLum > 0.962
+                    && areaFraction < 0.10
+                a.sunCenterX = clamp(cx / Double(max(1, w - 1)), 0, 1)
+                // L'analyse lit les lignes du haut vers le bas ; CoreImage
+                // compte depuis le bas.
+                a.sunCenterY = clamp(1 - cy / Double(max(1, h - 1)), 0, 1)
+                a.sunRadius = clamp(sqrt(Double(coreCount) / Double.pi) / shortSide,
+                                    0.012, 0.18)
+                var haloRadius = clamp(a.sunRadius * 4.4, 0.13, 0.42)
+                if falloff > 0.03 {
+                    let target = far + falloff * 0.32
+                    for bin in 2..<profile.count where profile[bin] > 0 && profile[bin] <= target {
+                        haloRadius = clamp(bounds[bin + 1], 0.11, 0.46)
+                        break
+                    }
+                }
+                a.sunHaloRadius = max(haloRadius, a.sunRadius * 2.3)
+            } else {
+                // Point le plus lumineux : géométrie de secours pour le
+                // curseur manuel, sans appliquer l'auto à tort.
+                a.sunCenterX = Double(brightestIndex % w) / Double(max(1, w - 1))
+                a.sunCenterY = 1 - Double(brightestIndex / w) / Double(max(1, h - 1))
+            }
+        }
+
         // Bruit et netteté : gradients entre pixels voisins.
         var gradSum = 0.0, gradCount = 0
         var gradients: [Double] = []
@@ -253,6 +370,18 @@ enum AutoEngine {
         s.shadows = clamp(18 + backlight * 62 + a.clippedShadows * 90, 0, 88)
         s.highlights = clamp(-(12 + backlight * 48 + a.clippedHighlights * 160), -88, 0)
         s.highlightRecovery = true
+
+        // Halo du soleil : intensité calculée depuis la force de la
+        // couronne et la confiance de détection. Sans soleil net, zéro,
+        // pour ne pas assombrir un ciel ou une lampe par erreur.
+        s.sunCenterX = a.sunCenterX
+        s.sunCenterY = a.sunCenterY
+        s.sunRadius = a.sunRadius
+        s.sunHaloRadius = a.sunHaloRadius
+        s.sunHalo = a.sunDetected
+            ? clamp(40 + a.sunHaloScore * 40 + a.sunConfidence * 18
+                    + min(10, a.clippedHighlights * 45), 45, 96)
+            : 0
 
         // Balance des noirs et des blancs, tons moyens, gamma, courbe.
         // Noir profond seulement si les ombres ne sont pas déjà bouchées.

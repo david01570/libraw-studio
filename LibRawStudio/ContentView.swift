@@ -281,7 +281,7 @@ struct AboutView: View {
     var body: some View {
         List {
             Section("À propos") {
-                LabeledContent("App", value: "RAW Studio 1.3")
+                LabeledContent("App", value: "RAW Studio 1.4")
                 LabeledContent("Moteur", value: "LibRaw \(LibRawBridge.version())")
                 Text("Version améliorée et non officielle construite autour de LibRaw, bibliothèque libre de décodage RAW, double licence LGPL-2.1 ou CDDL-1.0. Le développement fin reste plus poussé dans darktable sur ordinateur ; ici, tout se fait sur l'iPhone, hors ligne.")
                     .font(.footnote).foregroundStyle(.secondary)
