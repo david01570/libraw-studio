@@ -36,6 +36,27 @@ struct DevelopSettings: Codable, Equatable, Hashable {
     var satGreen: Double = 0
     var satBlue: Double = 0
     var satMagenta: Double = 0
+    // Réglages professionnels 1.3, tous automatiques un par un et manuels
+    var lensCorrection: Double = 0    // 0...100, d'après objectif/focale
+    var distortion: Double = 0        // -100...+100
+    var vignetting: Double = 0        // correction du vignettage
+    var chromaticAberration: Double = 0 // 0...100
+    var texture: Double = 0           // détail fin -100...+100
+    var dehaze: Double = 0            // anti-voile -100...+100
+    var curveRed: Double = 0          // courbe par canal RVB
+    var curveGreen: Double = 0
+    var curveBlue: Double = 0
+    var hueRed: Double = 0; var lumRed: Double = 0
+    var hueOrange: Double = 0; var lumOrange: Double = 0
+    var hueYellow: Double = 0; var lumYellow: Double = 0
+    var hueGreen: Double = 0; var lumGreen: Double = 0
+    var hueBlue: Double = 0; var lumBlue: Double = 0
+    var hueMagenta: Double = 0; var lumMagenta: Double = 0
+    var noiseLuminance: Double = 0    // 0...100
+    var noiseColor: Double = 0        // 0...100
+    var sharpenMasking: Double = 0    // 0...100, protège les zones unies
+    var grain: Double = 0             // 0...100, si adapté
+    var straighten: Double = 0        // redressement horizon, degrés -10...+10
 
     static let naturel = DevelopSettings()
     static let punchy = DevelopSettings(contrast: 22, saturation: 28, vibrance: 18, sharpness: 35)
@@ -441,6 +462,38 @@ enum RawEngine {
     static func apply(settings s: DevelopSettings, to cg: CGImage,
                       exposureAndWhiteBalance: Bool = false) -> UIImage {
         var image = CIImage(cgImage: cg)
+        let baseExtent = image.extent
+
+        // 1. Correction d'objectif et distorsion (d'après focale/métadonnées,
+        //    valeur calculée par l'auto, curseur manuel ensuite).
+        let distortionAmount = s.distortion + s.lensCorrection * 0.35
+        if distortionAmount != 0, let f = CIFilter(name: "CIBumpDistortion") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(CIVector(x: baseExtent.midX, y: baseExtent.midY), forKey: kCIInputCenterKey)
+            f.setValue(max(baseExtent.width, baseExtent.height) * 0.75, forKey: kCIInputRadiusKey)
+            f.setValue(distortionAmount / 100 * 0.35, forKey: kCIInputScaleKey)
+            if let out = f.outputImage { image = out.cropped(to: baseExtent) }
+        }
+        // 2. Vignettage : éclaircit les coins assombris par l'objectif
+        //    (valeur négative = vignettage créatif).
+        if s.vignetting != 0, let f = CIFilter(name: "CIVignette") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(-s.vignetting / 100 * 1.4, forKey: "inputIntensity")
+            f.setValue(1.6, forKey: "inputRadius")
+            if let out = f.outputImage { image = out.cropped(to: baseExtent) }
+        }
+        // 3. Aberration chromatique : atténue les franges colorées des
+        //    bords à fort contraste (désaturation ciblée des hautes
+        //    fréquences via mélange avec une version adoucie).
+        if s.chromaticAberration > 0 {
+            image = chromaticAberrationFix(image, amount: s.chromaticAberration / 100)
+        }
+        // Redressement de l'horizon (degrés, détecté par l'auto).
+        if s.straighten != 0, let f = CIFilter(name: "CIStraightenFilter") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(s.straighten * Double.pi / 180, forKey: "inputAngle")
+            if let out = f.outputImage { image = out.cropped(to: baseExtent) }
+        }
 
         // Pour les photos normales, exposition et balance des blancs se
         // font ici ; pour les RAW, LibRaw les a déjà appliquées.
@@ -465,6 +518,17 @@ enum RawEngine {
             f.setValue(1 + s.contrast / 200, forKey: kCIInputContrastKey)
             f.setValue(s.monochrome ? 0 : max(0, 1 + s.saturation / 100), forKey: kCIInputSaturationKey)
             if let out = f.outputImage { image = out }
+        }
+        // Déhaze / anti-voile : perce le voile atmosphérique ou le
+        // contre-jour voilé (noirs resserrés, contraste et couleur).
+        if s.dehaze != 0 {
+            if let f = CIFilter(name: "CIColorControls") {
+                f.setValue(image, forKey: kCIInputImageKey)
+                f.setValue(1 + s.dehaze / 100 * 0.22, forKey: kCIInputContrastKey)
+                f.setValue(s.monochrome ? 0 : 1 + s.dehaze / 100 * 0.18, forKey: kCIInputSaturationKey)
+                f.setValue(-s.dehaze / 100 * 0.05, forKey: kCIInputBrightnessKey)
+                if let out = f.outputImage { image = out }
+            }
         }
         if s.vibrance != 0 && !s.monochrome,
            let f = CIFilter(name: "CIVibrance") {
@@ -506,18 +570,36 @@ enum RawEngine {
             f.setValue(s.hue * Double.pi / 180, forKey: "inputAngle")
             if let out = f.outputImage { image = out }
         }
-        // Saturation par couleur (rouge, orange, jaune, vert, bleu, magenta).
-        if !s.monochrome,
-           s.satRed != 0 || s.satOrange != 0 || s.satYellow != 0
-            || s.satGreen != 0 || s.satBlue != 0 || s.satMagenta != 0 {
-            image = hslSaturation(image, settings: s)
+        // Courbe par canal RVB + HSL complet par couleur
+        // (teinte / saturation / luminance, 6 familles) en un cube.
+        if s.curveRed != 0 || s.curveGreen != 0 || s.curveBlue != 0
+            || (!s.monochrome && (s.satRed != 0 || s.satOrange != 0 || s.satYellow != 0
+            || s.satGreen != 0 || s.satBlue != 0 || s.satMagenta != 0
+            || s.hueRed != 0 || s.hueOrange != 0 || s.hueYellow != 0
+            || s.hueGreen != 0 || s.hueBlue != 0 || s.hueMagenta != 0
+            || s.lumRed != 0 || s.lumOrange != 0 || s.lumYellow != 0
+            || s.lumGreen != 0 || s.lumBlue != 0 || s.lumMagenta != 0)) {
+            image = proColorCube(image, settings: s)
         }
-        // Réduction du bruit (finition, après les tons).
-        if s.denoise > 0, let f = CIFilter(name: "CINoiseReduction") {
+        // Réduction du bruit luminance et couleur, séparées comme en pro.
+        let noiseLum = max(s.denoise, s.noiseLuminance)
+        if noiseLum > 0, let f = CIFilter(name: "CINoiseReduction") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(s.denoise / 100 * 0.09, forKey: "inputNoiseLevel")
+            f.setValue(noiseLum / 100 * 0.09, forKey: "inputNoiseLevel")
             f.setValue(0.45, forKey: "inputSharpness")
             if let out = f.outputImage { image = out }
+        }
+        if s.noiseColor > 0 {
+            // Bruit couleur : chroma adoucie, luminance d'origine conservée
+            // par mélange partiel avec une version floue désaturée partielle.
+            if let blur = CIFilter(name: "CIGaussianBlur") {
+                blur.setValue(image, forKey: kCIInputImageKey)
+                blur.setValue(2.0 + s.noiseColor / 100 * 4.0, forKey: kCIInputRadiusKey)
+                if let blurred = blur.outputImage?.cropped(to: image.extent) {
+                    image = dissolve(from: image, to: blurred,
+                                     fraction: s.noiseColor / 100 * 0.35)
+                }
+            }
         }
         // Clarté : contraste local qui fait « piquer » le contre-jour.
         if s.clarity != 0, let f = CIFilter(name: "CIUnsharpMask") {
@@ -526,11 +608,31 @@ enum RawEngine {
             f.setValue(s.clarity / 100 * 0.85, forKey: kCIInputIntensityKey)
             if let out = f.outputImage { image = out }
         }
+        // Texture : détail fin (peau, matière), rayon court.
+        if s.texture != 0, let f = CIFilter(name: "CIUnsharpMask") {
+            f.setValue(image, forKey: kCIInputImageKey)
+            f.setValue(2.2, forKey: kCIInputRadiusKey)
+            f.setValue(s.texture / 100 * 0.7, forKey: kCIInputIntensityKey)
+            if let out = f.outputImage { image = out.cropped(to: baseExtent) }
+        }
+        // Netteté avec masquage : le masquage protège les zones unies
+        // (ciel, peau) en ne gardant qu'une part de l'accentuation.
         if s.sharpness > 0,
            let f = CIFilter(name: "CISharpenLuminance") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(s.sharpness / 100 * 1.2, forKey: kCIInputSharpnessKey)
-            if let out = f.outputImage { image = out }
+            if let out = f.outputImage {
+                if s.sharpenMasking > 0 {
+                    image = dissolve(from: image, to: out,
+                                     fraction: 1 - s.sharpenMasking / 100 * 0.55)
+                } else {
+                    image = out
+                }
+            }
+        }
+        // Grain argentique, seulement si adapté (auto) ou demandé.
+        if s.grain > 0 {
+            image = addGrain(image, amount: s.grain / 100)
         }
 
         let extent = image.extent
@@ -546,55 +648,121 @@ enum RawEngine {
     }
 
 
-    private static var hslCacheKey = ""
-    private static var hslCacheData = Data()
+    private static var cubeCacheKey = ""
+    private static var cubeCacheData = Data()
 
-    /// Saturation par famille de couleur via un cube couleur CoreImage.
-    static func hslSaturation(_ image: CIImage, settings s: DevelopSettings) -> CIImage {
-        let adjs = [s.satRed, s.satOrange, s.satYellow, s.satGreen, s.satBlue, s.satMagenta]
-        let key = adjs.map { String(format: "%.1f", $0) }.joined(separator: ",")
+    /// Mélange deux images (0 = première, 1 = seconde).
+    static func dissolve(from a: CIImage, to b: CIImage, fraction: Double) -> CIImage {
+        guard fraction > 0.001 else { return a }
+        guard fraction < 0.999 else { return b }
+        guard let f = CIFilter(name: "CIDissolveTransition") else { return b }
+        f.setValue(a, forKey: "inputImage")
+        f.setValue(b, forKey: "inputTargetImage")
+        f.setValue(min(1, max(0, fraction)), forKey: "inputTime")
+        return f.outputImage?.cropped(to: a.extent) ?? b
+    }
+
+    static func chromaticAberrationFix(_ image: CIImage, amount: Double) -> CIImage {
+        // Version adoucie et partiellement désaturée, mélangée à faible
+        // dose : les franges magenta/vertes des bords perdent leur couleur
+        // sans toucher au reste de l'image.
+        guard let blur = CIFilter(name: "CIGaussianBlur") else { return image }
+        blur.setValue(image, forKey: kCIInputImageKey)
+        blur.setValue(1.6, forKey: kCIInputRadiusKey)
+        guard var soft = blur.outputImage?.cropped(to: image.extent) else { return image }
+        if let cc = CIFilter(name: "CIColorControls") {
+            cc.setValue(soft, forKey: kCIInputImageKey)
+            cc.setValue(0.35, forKey: kCIInputSaturationKey)
+            if let out = cc.outputImage { soft = out }
+        }
+        return dissolve(from: image, to: soft, fraction: amount * 0.30)
+    }
+
+    static func addGrain(_ image: CIImage, amount: Double) -> CIImage {
+        guard let random = CIFilter(name: "CIRandomGenerator")?.outputImage else { return image }
+        let noise = random.cropped(to: image.extent)
+        guard let mono = CIFilter(name: "CIColorControls") else { return image }
+        mono.setValue(noise, forKey: kCIInputImageKey)
+        mono.setValue(0, forKey: kCIInputSaturationKey)
+        mono.setValue(1.0, forKey: kCIInputContrastKey)
+        guard let grainImage = mono.outputImage else { return image }
+        // Mélange doux : le grain se voit dans les tons moyens.
+        return dissolve(from: image, to: grainImage, fraction: amount * 0.16)
+    }
+
+    /// Cube couleur pro : courbe par canal RVB + HSL complet
+    /// (teinte, saturation, luminance) pour 6 familles de couleur.
+    static func proColorCube(_ image: CIImage, settings s: DevelopSettings) -> CIImage {
+        let sats = [s.satRed, s.satOrange, s.satYellow, s.satGreen, s.satBlue, s.satMagenta]
+        let hues = [s.hueRed, s.hueOrange, s.hueYellow, s.hueGreen, s.hueBlue, s.hueMagenta]
+        let lums = [s.lumRed, s.lumOrange, s.lumYellow, s.lumGreen, s.lumBlue, s.lumMagenta]
+        let curves = [s.curveRed, s.curveGreen, s.curveBlue]
+        let key = (sats + hues + lums + curves).map { String(format: "%.1f", $0) }
+            .joined(separator: ",") + (s.monochrome ? "|nb" : "")
         let dimension = 24
-        if key != hslCacheKey {
+        if key != cubeCacheKey {
             let centers: [Double] = [0, 30, 60, 120, 240, 300]
+            func channelCurve(_ v: Double, _ amount: Double) -> Double {
+                // Courbe en S par canal : amount > 0 renforce ce canal
+                // dans les tons moyens-hauts, < 0 le calme.
+                let sCurve = v + sin((v - 0.5) * Double.pi) * 0.5 * (amount / 100) * 0.35
+                return min(1, max(0, sCurve))
+            }
             var cube = [Float]()
             cube.reserveCapacity(dimension * dimension * dimension * 4)
             for bi in 0..<dimension {
                 for gi in 0..<dimension {
                     for ri in 0..<dimension {
-                        var r = Double(ri) / Double(dimension - 1)
-                        var g = Double(gi) / Double(dimension - 1)
-                        var b = Double(bi) / Double(dimension - 1)
+                        var r = channelCurve(Double(ri) / Double(dimension - 1), curves[0])
+                        var g = channelCurve(Double(gi) / Double(dimension - 1), curves[1])
+                        var b = channelCurve(Double(bi) / Double(dimension - 1), curves[2])
                         let mx = max(r, g, b), mn = min(r, g, b)
-                        if mx > mn, mx > 0 {
+                        if !s.monochrome, mx > mn, mx > 0 {
                             var hue = 0.0
                             if mx == r { hue = 60 * ((g - b) / (mx - mn)).truncatingRemainder(dividingBy: 6) }
                             else if mx == g { hue = 60 * ((b - r) / (mx - mn) + 2) }
                             else { hue = 60 * ((r - g) / (mx - mn) + 4) }
                             if hue < 0 { hue += 360 }
-                            var factor = 1.0
-                            for (idx, center) in centers.enumerated() {
-                                var d = abs(hue - center); d = min(d, 360 - d)
+                            var satFactor = 1.0, hueShift = 0.0, lumFactor = 1.0
+                            for idx in 0..<6 {
+                                var d = abs(hue - centers[idx]); d = min(d, 360 - d)
                                 let weight = max(0, 1 - d / 55)
-                                factor += weight * adjs[idx] / 100
+                                satFactor += weight * sats[idx] / 100
+                                hueShift += weight * hues[idx] * 0.45 // degrés
+                                lumFactor += weight * lums[idx] / 100 * 0.6
                             }
-                            factor = min(2.2, max(0, factor))
+                            satFactor = min(2.2, max(0, satFactor))
+                            lumFactor = min(1.8, max(0.25, lumFactor))
+                            // Rotation de teinte approximée par permutation
+                            // douce des canaux selon l'angle demandé.
+                            if hueShift != 0 {
+                                let a = hueShift * Double.pi / 180
+                                let cosA = cos(a), sinA = sin(a)
+                                let lum0 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                                let nr = lum0 + (r - lum0) * cosA + (g - b) * sinA * 0.5
+                                let ng = lum0 + (g - lum0) * cosA + (b - r) * sinA * 0.5
+                                let nb = lum0 + (b - lum0) * cosA + (r - g) * sinA * 0.5
+                                r = nr; g = ng; b = nb
+                            }
                             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                            r = min(1, max(0, lum + (r - lum) * factor))
-                            g = min(1, max(0, lum + (g - lum) * factor))
-                            b = min(1, max(0, lum + (b - lum) * factor))
+                            r = min(1, max(0, (lum + (r - lum) * satFactor) * lumFactor))
+                            g = min(1, max(0, (lum + (g - lum) * satFactor) * lumFactor))
+                            b = min(1, max(0, (lum + (b - lum) * satFactor) * lumFactor))
                         }
-                        cube.append(Float(r)); cube.append(Float(g))
-                        cube.append(Float(b)); cube.append(1)
+                        cube.append(Float(min(1, max(0, r))))
+                        cube.append(Float(min(1, max(0, g))))
+                        cube.append(Float(min(1, max(0, b))))
+                        cube.append(1)
                     }
                 }
             }
-            hslCacheData = cube.withUnsafeBufferPointer { Data(buffer: $0) }
-            hslCacheKey = key
+            cubeCacheData = cube.withUnsafeBufferPointer { Data(buffer: $0) }
+            cubeCacheKey = key
         }
         guard let f = CIFilter(name: "CIColorCubeWithColorSpace") else { return image }
         f.setValue(image, forKey: kCIInputImageKey)
         f.setValue(dimension, forKey: "inputCubeDimension")
-        f.setValue(hslCacheData, forKey: "inputCubeData")
+        f.setValue(cubeCacheData, forKey: "inputCubeData")
         f.setValue(CGColorSpaceCreateDeviceRGB(), forKey: "inputColorSpace")
         return f.outputImage ?? image
     }

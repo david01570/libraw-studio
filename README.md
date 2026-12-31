@@ -16,16 +16,23 @@ Aucun décodage natif iOS n'est utilisé pour le RAW.
 - Aperçu intégré au fichier, comparaison avant/après
 - Métadonnées : boîtier, objectif, dimensions, ISO, vitesse, ouverture,
   focale, date, GPS quand présent
-- **Auto contre-jour (1.2)** : prise de photo dans l'app ou import, analyse
-  automatique (histogramme, contre-jour centre/bords, hautes lumières
-  cramées, ombres bouchées, dominante de couleur, bruit, netteté), puis
-  application des meilleurs réglages **un par un, progression affichée** :
-  exposition, hautes lumières, ombres, balance des blancs (température et
-  teinte), balance des noirs, point blanc, tons moyens, gamma, courbe,
-  contraste, clarté, vibrance, saturation, saturation par couleur (rouge,
-  orange, jaune, vert, bleu, magenta), teinte globale, bruit, netteté.
-  Curseurs résultants visibles et modifiables, avant/après, auto à l'import
-  réglable, lot analysé photo par photo
+- **Auto professionnel (1.3)** : prise de photo dans l'app ou import,
+  analyse automatique complète (histogramme, contre-jour, hautes lumières,
+  ombres, dominante, vignettage des coins, voile, horizon, peau probable,
+  bruit, netteté, métadonnées objectif/focale/ouverture/ISO), puis
+  application de **tous les réglages pro un par un, dans l'ordre du
+  métier, progression et diagnostic affichés à chaque étape** :
+  correction d'objectif, distorsion, vignettage, aberration chromatique,
+  exposition, récupération des hautes lumières, débouchage des ombres,
+  balance des blancs température et teinte, balance des noirs, point
+  blanc, tons moyens, gamma, courbe générale, courbe par canal RVB,
+  contraste, clarté, texture, déhaze, vibrance, saturation globale,
+  HSL teinte/saturation/luminance pour rouge, orange, jaune, vert, bleu
+  et magenta, teinte globale, noir et blanc si adapté, bruit luminance,
+  bruit couleur, netteté et masquage, grain si adapté, redressement de
+  l'horizon, recadrage suggéré. Rapport pro réglage par réglage, valeurs
+  affichées, curseurs manuels pour tout, avant/après, annuler/refaire
+  l'auto, auto à l'import réglable, lot analysé photo par photo
 - Exposition EV, température, teinte, contraste, saturation, vibrance,
   hautes lumières, ombres, netteté, noir et blanc
 - Qualité de dématriçage LibRaw (rapide à maximale), récupération des hautes
@@ -52,4 +59,4 @@ Aucun décodage natif iOS n'est utilisé pour le RAW.
 
 GitHub Actions, runner macOS : récupération de LibRaw 0.22.3, XcodeGen,
 archive Release non signée, packaging `Payload/` en `.ipa`, artefact
-`RAWStudio-1.0-NON-SIGNE` (nom historique, IPA 1.2 dedans).
+`RAWStudio-1.0-NON-SIGNE` (nom historique, IPA 1.3 dedans).

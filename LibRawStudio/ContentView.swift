@@ -148,7 +148,7 @@ struct ContentView: View {
                 var item = RawEngine.inspect(url)
                 if auto, item.isSupported,
                    let (analysis, settings) = try? AutoEngine.analyzeAndSettings(
-                    url: url, base: DevelopSettings(), iso: item.metadata?.iso ?? 0) {
+                    url: url, base: DevelopSettings(), iso: item.metadata?.iso ?? 0, focalLength: item.metadata?.focalLength ?? 0, aperture: item.metadata?.aperture ?? 0, hasLensInfo: !(item.metadata?.lens.isEmpty ?? true)) {
                     item.autoSettings = settings
                     item.autoSummary = analysis.diagnostic
                 }
@@ -186,7 +186,7 @@ struct ContentView: View {
                         var item = RawEngine.inspect(copy)
                         if auto, item.isSupported,
                            let (analysis, settings) = try? AutoEngine.analyzeAndSettings(
-                            url: copy, base: DevelopSettings(), iso: item.metadata?.iso ?? 0) {
+                            url: copy, base: DevelopSettings(), iso: item.metadata?.iso ?? 0, focalLength: item.metadata?.focalLength ?? 0, aperture: item.metadata?.aperture ?? 0, hasLensInfo: !(item.metadata?.lens.isEmpty ?? true)) {
                             item.autoSettings = settings
                             item.autoSummary = analysis.diagnostic
                         }
@@ -241,7 +241,7 @@ struct ContentView: View {
                     var inspected = RawEngine.inspect(url)
                     if auto, inspected.isSupported,
                        let (analysis, settings) = try? AutoEngine.analyzeAndSettings(
-                        url: url, base: DevelopSettings(), iso: inspected.metadata?.iso ?? 0) {
+                        url: url, base: DevelopSettings(), iso: inspected.metadata?.iso ?? 0, focalLength: inspected.metadata?.focalLength ?? 0, aperture: inspected.metadata?.aperture ?? 0, hasLensInfo: !(inspected.metadata?.lens.isEmpty ?? true)) {
                         inspected.autoSettings = settings
                         inspected.autoSummary = analysis.diagnostic
                     }
@@ -281,7 +281,7 @@ struct AboutView: View {
     var body: some View {
         List {
             Section("À propos") {
-                LabeledContent("App", value: "RAW Studio 1.2")
+                LabeledContent("App", value: "RAW Studio 1.3")
                 LabeledContent("Moteur", value: "LibRaw \(LibRawBridge.version())")
                 Text("Version améliorée et non officielle construite autour de LibRaw, bibliothèque libre de décodage RAW, double licence LGPL-2.1 ou CDDL-1.0. Le développement fin reste plus poussé dans darktable sur ordinateur ; ici, tout se fait sur l'iPhone, hors ligne.")
                     .font(.footnote).foregroundStyle(.secondary)

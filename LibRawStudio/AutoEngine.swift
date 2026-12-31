@@ -22,6 +22,15 @@ struct PhotoAnalysis: Equatable {
     var sharpnessEstimate: Double = 0
     var hueSaturations: [Double] = [0, 0, 0, 0, 0, 0] // rouge, orange, jaune, vert, bleu, magenta
     var hueWeights: [Double] = [0, 0, 0, 0, 0, 0]
+    // Analyse professionnelle 1.3
+    var cornerLuminance: Double = 0
+    var vignetteScore: Double = 0     // coins plus sombres que le centre
+    var blackLift: Double = 0         // noirs voilés (p1 élevé)
+    var hazeScore: Double = 0         // voile atmosphérique / contre-jour voilé
+    var tiltDegrees: Double = 0       // horizon penché estimé
+    var tiltConfidence: Double = 0
+    var hueLuminances: [Double] = [0, 0, 0, 0, 0, 0]
+    var skinWeight: Double = 0        // tons chair probables (orange)
 
     var diagnostic: String {
         var parts: [String] = []
@@ -44,6 +53,12 @@ struct PhotoAnalysis: Equatable {
         if dynamicRange < 0.45 {
             parts.append("contraste faible")
         }
+        if hazeScore > 0.45 { parts.append("voile à percer") }
+        if vignetteScore > 0.18 { parts.append("vignettage d'objectif") }
+        if tiltConfidence > 0.35, abs(tiltDegrees) > 0.6 {
+            parts.append("horizon penché de \(String(format: "%.1f", abs(tiltDegrees)))°")
+        }
+        if meanSaturation < 0.05 { parts.append("quasi monochrome d'origine") }
         if parts.isEmpty { parts.append("Exposition déjà équilibrée") }
         return parts.joined(separator: " · ")
     }
@@ -77,7 +92,10 @@ enum AutoEngine {
         var borderSum = 0.0, borderCount = 0
         var neutralR = 0.0, neutralG = 0.0, neutralB = 0.0, neutralCount = 0
         var hueSatSum = [Double](repeating: 0, count: 6)
+        var hueLumSum = [Double](repeating: 0, count: 6)
         var hueCount = [Double](repeating: 0, count: 6)
+        var cornerSum = 0.0, cornerCount = 0
+        var skinCount = 0
         let hueCenters: [Double] = [0, 30, 60, 120, 240, 300]
 
         for y in 0..<h {
@@ -102,6 +120,13 @@ enum AutoEngine {
                 if fx < 0.12 || fx > 0.88 || fy < 0.12 || fy > 0.88 {
                     borderSum += lum; borderCount += 1
                 }
+                if (fx < 0.14 || fx > 0.86) && (fy < 0.14 || fy > 0.86) {
+                    cornerSum += lum; cornerCount += 1
+                }
+                // Tons chair probables : orange peu saturé, luminance moyenne.
+                if r > g, g > b, sat > 0.12, sat < 0.55, lum > 0.18, lum < 0.82 {
+                    skinCount += 1
+                }
                 // Pixels quasi neutres : ils révèlent la dominante de couleur.
                 if sat < 0.14, lum > 0.12, lum < 0.88 {
                     neutralR += r; neutralG += g; neutralB += b; neutralCount += 1
@@ -117,7 +142,7 @@ enum AutoEngine {
                         var d = abs(hue - center); d = min(d, 360 - d)
                         if d < bestDist { bestDist = d; best = idx }
                     }
-                    hueSatSum[best] += sat; hueCount[best] += 1
+                    hueSatSum[best] += sat; hueLumSum[best] += lum; hueCount[best] += 1
                 }
             }
         }
@@ -144,7 +169,14 @@ enum AutoEngine {
         for i in 0..<6 {
             a.hueWeights[i] = hueCount[i] / count
             a.hueSaturations[i] = hueCount[i] > 20 ? hueSatSum[i] / hueCount[i] : 0
+            a.hueLuminances[i] = hueCount[i] > 20 ? hueLumSum[i] / hueCount[i] : 0
         }
+        a.cornerLuminance = cornerCount > 0 ? cornerSum / Double(cornerCount) : a.meanLuminance
+        a.vignetteScore = clamp((a.centerLuminance - a.cornerLuminance) * 2.4, 0, 1)
+        a.blackLift = percentile(0.01)
+        a.hazeScore = clamp(a.blackLift * 2.6 + max(0, 0.62 - a.dynamicRange) * 0.9
+                            + a.backlightScore * 0.25, 0, 1)
+        a.skinWeight = Double(skinCount) / count
         // Contre-jour : fond nettement plus lumineux que le centre,
         // hautes lumières cramées et ombres présentes en même temps.
         let centerGap = max(0, a.borderLuminance - a.centerLuminance)
@@ -168,13 +200,43 @@ enum AutoEngine {
         gradients.sort()
         a.noiseEstimate = gradients.isEmpty ? 0 : gradients[gradients.count / 2]
         a.sharpnessEstimate = gradCount > 0 ? gradSum / Double(gradCount) : 0
+
+        // Horizon : les lignes horizontales fortes (horizon, architecture)
+        // ont un gradient vertical ; leur écart donne la penchaison.
+        var tiltSum = 0.0, tiltWeight = 0.0
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                func lumAt(_ xx: Int, _ yy: Int) -> Double {
+                    let i = (yy * w + xx) * 4
+                    return (0.2126 * Double(pixels[i]) + 0.7152 * Double(pixels[i + 1])
+                            + 0.0722 * Double(pixels[i + 2])) / 255
+                }
+                let gx = lumAt(x + 1, y) - lumAt(x - 1, y)
+                let gy = lumAt(x, y + 1) - lumAt(x, y - 1)
+                let mag = abs(gy)
+                // Ligne quasi horizontale : gradient surtout vertical.
+                if mag > 0.10, abs(gx) < mag * 0.45 {
+                    let angle = atan2(gx, gy) * 180 / Double.pi
+                    if abs(angle) < 12 {
+                        tiltSum += angle * mag
+                        tiltWeight += mag
+                    }
+                }
+            }
+        }
+        if tiltWeight > 0 {
+            a.tiltDegrees = tiltSum / tiltWeight
+            a.tiltConfidence = clamp(tiltWeight / Double(w * h) * 55, 0, 1)
+        }
         return a
     }
 
     // MARK: - Réglages fins automatiques, adaptés à la photo
 
     static func settings(for a: PhotoAnalysis, base: DevelopSettings,
-                         isRaw: Bool, iso: Double) -> DevelopSettings {
+                         isRaw: Bool, iso: Double,
+                         focalLength: Double = 0, aperture: Double = 0,
+                         hasLensInfo: Bool = false) -> DevelopSettings {
         var s = base
         let backlight = a.backlightScore
 
@@ -232,14 +294,74 @@ enum AutoEngine {
                 : (iso >= 800 || a.noiseEstimate > 0.016 ? 1 : 0)
             s.quality = max(s.quality, 2)
         }
-        s.monochrome = false
+        // --- Niveau professionnel 1.3, chaque réglage depuis l'analyse ---
+
+        // Objectif : correction d'après focale et objectif connu.
+        if focalLength > 0 || hasLensInfo {
+            s.lensCorrection = hasLensInfo ? 75 : 45
+            // Grand-angle : distorsion en barillet à corriger ; télé : faible.
+            s.distortion = focalLength > 0 && focalLength < 20 ? 22
+                : focalLength < 28 ? 12 : focalLength > 85 ? -4 : 4
+        } else {
+            s.lensCorrection = 25
+            s.distortion = 0
+        }
+        // Vignettage mesuré dans les coins + grande ouverture.
+        s.vignetting = clamp(a.vignetteScore * 85
+                             + (aperture > 0 && aperture <= 2.8 ? 18 : 0), 0, 80)
+        // Aberration chromatique : bords durs et hautes lumières cramées.
+        s.chromaticAberration = clamp(25 + a.clippedHighlights * 220
+                                      + (focalLength > 0 && focalLength < 24 ? 20 : 0), 15, 75)
+        // Texture : détail fin, douceur si peau probable ou bruit.
+        s.texture = a.skinWeight > 0.10 ? -12
+            : clamp(16 + (0.55 - a.dynamicRange) * 22 - (noisy ? 18 : 0), -10, 42)
+        // Déhaze : voile mesuré (noirs relevés, dynamique écrasée).
+        s.dehaze = clamp(a.hazeScore * 62 + backlight * 14, 0, 68)
+        // Courbe par canal RVB : équilibre les dominantes résiduelles.
+        s.curveRed = clamp(-warmCast * 55, -30, 30)
+        s.curveBlue = clamp(warmCast * 55, -30, 30)
+        s.curveGreen = clamp(-greenCast * 60, -30, 30)
+        // HSL complet : teinte et luminance par famille, en plus de la
+        // saturation déjà calculée. Ciel bleu trop clair assombri,
+        // verdure relevée, peau protégée.
+        let lumAdj = a.hueLuminances.map { lum -> Double in
+            lum <= 0 ? 0 : clamp((0.46 - lum) * 55, -26, 26)
+        }
+        s.lumRed = lumAdj[0]; s.lumOrange = a.skinWeight > 0.08 ? clamp(lumAdj[1], -8, 12) : lumAdj[1]
+        s.lumYellow = lumAdj[2]; s.lumGreen = lumAdj[3]
+        s.lumBlue = backlight > 0.3 ? clamp(lumAdj[4] - 14, -34, 20) : lumAdj[4]
+        s.lumMagenta = lumAdj[5]
+        s.hueRed = clamp(-warmCast * 18, -12, 12)
+        s.hueOrange = a.skinWeight > 0.08 ? -4 : 0
+        s.hueYellow = clamp(-warmCast * 10, -10, 10)
+        s.hueGreen = clamp(greenCast * 22, -14, 14)
+        s.hueBlue = backlight > 0.3 ? 6 : 0
+        s.hueMagenta = clamp(-greenCast * 16, -12, 12)
+        // Bruit luminance et couleur séparés, masquage de netteté.
+        s.noiseLuminance = s.denoise
+        s.noiseColor = clamp(s.denoise * 0.85 + (iso >= 1600 ? 18 : 0), 0, 85)
+        s.sharpenMasking = clamp(noisy ? 68 : (a.skinWeight > 0.10 ? 58 : 42), 25, 80)
+        // Noir et blanc seulement si la photo est quasi monochrome.
+        s.monochrome = a.meanSaturation < 0.05
+        // Grain argentique si adapté : hauts ISO ou noir et blanc.
+        s.grain = s.monochrome ? 20 : (iso >= 3200 ? 14 : (noisy ? 8 : 0))
+        // Horizon : redressement seulement si la détection est sûre.
+        if a.tiltConfidence > 0.35, abs(a.tiltDegrees) > 0.6, abs(a.tiltDegrees) < 8 {
+            s.straighten = clamp(-a.tiltDegrees, -8, 8)
+            // Recadrage suggéré pour absorber les coins du redressement.
+            s.cropInset = max(s.cropInset, min(9, abs(a.tiltDegrees) * 2.2))
+        } else {
+            s.straighten = 0
+        }
         return s
     }
 
     /// Analyse une photo (RAW via LibRaw, normale via ImageIO) et renvoie
     /// le diagnostic et les réglages automatiques. Hors thread principal.
     static func analyzeAndSettings(url: URL, base: DevelopSettings,
-                                   iso: Double) throws -> (PhotoAnalysis, DevelopSettings) {
+                                   iso: Double, focalLength: Double = 0,
+                                   aperture: Double = 0,
+                                   hasLensInfo: Bool = false) throws -> (PhotoAnalysis, DevelopSettings) {
         let neutral = DevelopSettings()
         let image = try RawEngine.develop(url: url, settings: neutral, halfSize: true)
         guard let analysis = analyze(image: image) else {
@@ -247,7 +369,9 @@ enum AutoEngine {
                           userInfo: [NSLocalizedDescriptionKey: "Analyse automatique impossible sur cette photo."])
         }
         let isRaw = RawEngine.sniffKind(of: url) == .raw
-        return (analysis, settings(for: analysis, base: base, isRaw: isRaw, iso: iso))
+        return (analysis, settings(for: analysis, base: base, isRaw: isRaw, iso: iso,
+                                   focalLength: focalLength, aperture: aperture,
+                                   hasLensInfo: hasLensInfo))
     }
 
     static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {

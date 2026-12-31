@@ -19,6 +19,9 @@ struct EditorView: View {
     @State private var autoProgress: Double = 0
     @State private var autoRunning = false
     @State private var batchAuto = true
+    @State private var autoReport: [String] = []
+    @State private var preAutoSettings: DevelopSettings?
+    @State private var lastAutoSettings: DevelopSettings?
     @State private var busyText = "Développement…"
     @AppStorage("autoOnImport") private var autoOnImport = true
 
@@ -92,7 +95,7 @@ struct EditorView: View {
     private var autoSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Auto contre-jour").font(.headline)
+                Text("Auto professionnel, un par un").font(.headline)
                 Spacer()
                 if let analysis {
                     Text(analysis.diagnostic).font(.caption)
@@ -105,16 +108,46 @@ struct EditorView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Button { Task { await runAuto() } } label: {
-                Label("Analyser et appliquer les meilleurs réglages, un par un",
+                Label("Analyser et appliquer tous les réglages pro, un par un",
                       systemImage: "wand.and.stars")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .disabled(autoRunning || !item.isSupported)
+            if preAutoSettings != nil || lastAutoSettings != nil {
+                HStack {
+                    Button { undoAuto() } label: {
+                        Label("Annuler l'auto", systemImage: "arrow.uturn.backward")
+                    }
+                    .disabled(preAutoSettings == nil || autoRunning)
+                    Spacer()
+                    Button { redoAuto() } label: {
+                        Label("Refaire l'auto", systemImage: "arrow.uturn.forward")
+                    }
+                    .disabled(lastAutoSettings == nil || autoRunning)
+                }
+                .buttonStyle(.bordered)
+                .font(.callout)
+            }
+            if !autoReport.isEmpty {
+                DisclosureGroup("Rapport pro, réglage par réglage (\(autoReport.count))") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(autoReport.enumerated()), id: \.offset) { _, line in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.teal).font(.caption)
+                                Text(line).font(.caption)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.callout)
+            }
             Toggle("Appliquer automatiquement à l'import et à la prise de photo",
                    isOn: $autoOnImport)
                 .font(.callout)
-            Text("L'app analyse histogramme, contre-jour, hautes lumières, ombres, balance des blancs, bruit et netteté, puis applique chaque réglage fin un par un. Les curseurs restent modifiables ensuite, avant/après en haut à droite.")
+            Text("Comme un professionnel : objectif, distorsion, vignettage, aberration chromatique, exposition, hautes lumières, ombres, balances, courbes RVB, contraste, clarté, texture, déhaze, HSL par couleur, bruit luminance et couleur, netteté masquée, grain, horizon et recadrage, calculés depuis l'analyse et appliqués un par un. Valeurs affichées, curseurs modifiables, avant/après en haut à droite.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding()
@@ -130,8 +163,15 @@ struct EditorView: View {
         let url = item.url
         let base = settings
         let iso = item.metadata?.iso ?? 0
+        let focal = item.metadata?.focalLength ?? 0
+        let aperture = item.metadata?.aperture ?? 0
+        let hasLens = !(item.metadata?.lens.isEmpty ?? true)
+        preAutoSettings = settings
+        autoReport = []
         let result = await Task.detached(priority: .userInitiated) {
-            try? AutoEngine.analyzeAndSettings(url: url, base: base, iso: iso)
+            try? AutoEngine.analyzeAndSettings(url: url, base: base, iso: iso,
+                                               focalLength: focal, aperture: aperture,
+                                               hasLensInfo: hasLens)
         }.value
         guard let (found, target) = result else {
             autoRunning = false
@@ -145,47 +185,106 @@ struct EditorView: View {
         autoProgress = 0.12
         try? await Task.sleep(nanoseconds: 450_000_000)
 
-        // Application un par un, aux petits oignons : chaque réglage se
-        // pose, l'aperçu se met à jour, puis on passe au suivant.
-        let steps: [(String, (inout DevelopSettings) -> Void)] = [
-            ("Exposition", { $0.exposure = target.exposure }),
-            ("Récupération des hautes lumières", { $0.highlights = target.highlights; $0.highlightRecovery = true }),
-            ("Débouchage des ombres", { $0.shadows = target.shadows }),
-            ("Balance des blancs : température", { $0.temperature = target.temperature }),
-            ("Balance des blancs : teinte", { $0.tint = target.tint }),
-            ("Balance des noirs", { $0.blackPoint = target.blackPoint }),
-            ("Balance des blancs : point blanc", { $0.whitePoint = target.whitePoint }),
-            ("Tons moyens", { $0.midtones = target.midtones }),
-            ("Gamma", { $0.gamma = target.gamma }),
-            ("Courbe", { $0.curve = target.curve }),
-            ("Contraste", { $0.contrast = target.contrast }),
-            ("Clarté, ça pique", { $0.clarity = target.clarity }),
-            ("Vibrance", { $0.vibrance = target.vibrance }),
-            ("Saturation", { $0.saturation = target.saturation }),
-            ("Saturation par couleur", {
-                $0.satRed = target.satRed; $0.satOrange = target.satOrange
-                $0.satYellow = target.satYellow; $0.satGreen = target.satGreen
-                $0.satBlue = target.satBlue; $0.satMagenta = target.satMagenta
-                $0.hue = target.hue
-            }),
-            ("Réduction du bruit", { $0.denoise = target.denoise; $0.noiseReduction = target.noiseReduction }),
-            ("Netteté", { $0.sharpness = target.sharpness; $0.quality = target.quality })
+        // Application un par un, comme un professionnel : chaque réglage
+        // se pose dans l'ordre du métier, avec son diagnostic et sa
+        // valeur, l'aperçu se met à jour, puis on passe au suivant.
+        func v(_ x: Double) -> String { String(format: "%+.0f", x) }
+        let steps: [(String, String, (inout DevelopSettings) -> Void)] = [
+            ("Correction d'objectif", "objectif \(hasLens ? "reconnu" : "estimé"), focale \(focal > 0 ? "\(Int(focal)) mm" : "inconnue") → \(v(target.lensCorrection))",
+             { $0.lensCorrection = target.lensCorrection }),
+            ("Distorsion", "géométrie \(v(target.distortion))", { $0.distortion = target.distortion }),
+            ("Vignettage", "coins \(Int(found.vignetteScore * 100)) % plus sombres → correction \(v(target.vignetting))",
+             { $0.vignetting = target.vignetting }),
+            ("Aberration chromatique", "franges des bords durs → \(v(target.chromaticAberration))",
+             { $0.chromaticAberration = target.chromaticAberration }),
+            ("Exposition", "médiane \(Int(found.medianLuminance * 100)) % → \(String(format: "%+.2f", target.exposure)) EV",
+             { $0.exposure = target.exposure }),
+            ("Récupération des hautes lumières", "\(Int(found.clippedHighlights * 100)) % cramées → \(v(target.highlights))",
+             { $0.highlights = target.highlights; $0.highlightRecovery = true }),
+            ("Débouchage des ombres", "\(Int(found.clippedShadows * 100)) % bouchées → \(v(target.shadows))",
+             { $0.shadows = target.shadows }),
+            ("Balance des blancs : température", "dominante mesurée sur les neutres → \(v(target.temperature))",
+             { $0.temperature = target.temperature }),
+            ("Balance des blancs : teinte", "axe vert/magenta → \(v(target.tint))",
+             { $0.tint = target.tint }),
+            ("Balance des noirs", "point noir \(v(target.blackPoint))", { $0.blackPoint = target.blackPoint }),
+            ("Point blanc", "point blanc \(v(target.whitePoint))", { $0.whitePoint = target.whitePoint }),
+            ("Tons moyens", "tons moyens \(v(target.midtones))", { $0.midtones = target.midtones }),
+            ("Gamma", "gamma \(v(target.gamma))", { $0.gamma = target.gamma }),
+            ("Courbe générale", "dynamique \(Int(found.dynamicRange * 100)) % → courbe \(v(target.curve))",
+             { $0.curve = target.curve }),
+            ("Courbe par canal RVB", "rouge \(v(target.curveRed)), vert \(v(target.curveGreen)), bleu \(v(target.curveBlue))",
+             { $0.curveRed = target.curveRed; $0.curveGreen = target.curveGreen; $0.curveBlue = target.curveBlue }),
+            ("Contraste", "contraste \(v(target.contrast))", { $0.contrast = target.contrast }),
+            ("Clarté, ça pique", "contraste local \(v(target.clarity))", { $0.clarity = target.clarity }),
+            ("Texture", "détail fin \(v(target.texture))\(found.skinWeight > 0.10 ? ", peau protégée" : "")",
+             { $0.texture = target.texture }),
+            ("Déhaze, anti-voile", "voile \(Int(found.hazeScore * 100)) % → \(v(target.dehaze))",
+             { $0.dehaze = target.dehaze }),
+            ("Vibrance", "vibrance \(v(target.vibrance))", { $0.vibrance = target.vibrance }),
+            ("Saturation globale", "saturation moyenne \(Int(found.meanSaturation * 100)) % → \(v(target.saturation))",
+             { $0.saturation = target.saturation }),
+            ("HSL rouge", "teinte \(v(target.hueRed)), saturation \(v(target.satRed)), luminance \(v(target.lumRed))",
+             { $0.hueRed = target.hueRed; $0.satRed = target.satRed; $0.lumRed = target.lumRed }),
+            ("HSL orange", "teinte \(v(target.hueOrange)), saturation \(v(target.satOrange)), luminance \(v(target.lumOrange))",
+             { $0.hueOrange = target.hueOrange; $0.satOrange = target.satOrange; $0.lumOrange = target.lumOrange }),
+            ("HSL jaune", "teinte \(v(target.hueYellow)), saturation \(v(target.satYellow)), luminance \(v(target.lumYellow))",
+             { $0.hueYellow = target.hueYellow; $0.satYellow = target.satYellow; $0.lumYellow = target.lumYellow }),
+            ("HSL vert", "teinte \(v(target.hueGreen)), saturation \(v(target.satGreen)), luminance \(v(target.lumGreen))",
+             { $0.hueGreen = target.hueGreen; $0.satGreen = target.satGreen; $0.lumGreen = target.lumGreen }),
+            ("HSL bleu", "teinte \(v(target.hueBlue)), saturation \(v(target.satBlue)), luminance \(v(target.lumBlue))",
+             { $0.hueBlue = target.hueBlue; $0.satBlue = target.satBlue; $0.lumBlue = target.lumBlue }),
+            ("HSL magenta", "teinte \(v(target.hueMagenta)), saturation \(v(target.satMagenta)), luminance \(v(target.lumMagenta))",
+             { $0.hueMagenta = target.hueMagenta; $0.satMagenta = target.satMagenta; $0.lumMagenta = target.lumMagenta }),
+            ("Teinte globale", "teinte \(v(target.hue))°", { $0.hue = target.hue }),
+            ("Noir et blanc si adapté", target.monochrome ? "photo quasi monochrome : noir et blanc appliqué" : "couleur conservée",
+             { $0.monochrome = target.monochrome }),
+            ("Bruit luminance", "ISO \(Int(iso)), bruit mesuré → \(v(target.noiseLuminance))",
+             { $0.noiseLuminance = target.noiseLuminance; $0.denoise = target.denoise; $0.noiseReduction = target.noiseReduction }),
+            ("Bruit couleur", "chroma → \(v(target.noiseColor))", { $0.noiseColor = target.noiseColor }),
+            ("Netteté et masquage", "netteté \(v(target.sharpness)), masquage \(v(target.sharpenMasking))",
+             { $0.sharpness = target.sharpness; $0.sharpenMasking = target.sharpenMasking; $0.quality = target.quality }),
+            ("Grain si adapté", target.grain > 0 ? "grain argentique \(v(target.grain))" : "pas de grain, photo propre",
+             { $0.grain = target.grain }),
+            ("Redressement de l'horizon", target.straighten != 0
+                ? "penchaison \(String(format: "%.1f", found.tiltDegrees))° → correction \(String(format: "%+.1f", target.straighten))°"
+                : "horizon déjà droit",
+             { $0.straighten = target.straighten }),
+            ("Recadrage suggéré", target.cropInset > base.cropInset
+                ? "resserrement \(v(target.cropInset)) % pour absorber le redressement"
+                : "cadrage d'origine conservé",
+             { $0.cropInset = target.cropInset })
         ]
         for (index, step) in steps.enumerated() {
-            autoStep = "Réglage \(index + 1)/\(steps.count) : \(step.0)…"
+            autoStep = "Réglage \(index + 1)/\(steps.count) : \(step.0) — \(step.1)"
             var next = settings
-            step.1(&next)
+            step.2(&next)
             settings = next
+            autoReport.append("\(index + 1). \(step.0) : \(step.1)")
             autoProgress = 0.12 + 0.88 * Double(index + 1) / Double(steps.count)
             await render()
-            try? await Task.sleep(nanoseconds: 160_000_000)
+            try? await Task.sleep(nanoseconds: 130_000_000)
         }
+        lastAutoSettings = settings
         autoStep = "Terminé : \(found.diagnostic). Curseurs modifiables ci-dessous."
         autoProgress = 1
         try? await Task.sleep(nanoseconds: 600_000_000)
         autoRunning = false
         autoStep = nil
         autoProgress = 0
+    }
+
+    private func undoAuto() {
+        guard let pre = preAutoSettings else { return }
+        lastAutoSettings = settings
+        settings = pre
+        preAutoSettings = nil
+    }
+
+    private func redoAuto() {
+        guard let last = lastAutoSettings else { return }
+        preAutoSettings = settings
+        settings = last
     }
 
     private var presets: some View {
@@ -245,13 +344,49 @@ struct EditorView: View {
             slider("Courbe", value: $settings.curve, range: -100...100)
             slider("Teinte globale", value: $settings.hue, range: -180...180)
             slider("Réduction du bruit (finition)", value: $settings.denoise, range: 0...100)
-            DisclosureGroup("Saturation par couleur") {
-                slider("Rouge", value: $settings.satRed, range: -100...100)
-                slider("Orange", value: $settings.satOrange, range: -100...100)
-                slider("Jaune", value: $settings.satYellow, range: -100...100)
-                slider("Vert", value: $settings.satGreen, range: -100...100)
-                slider("Bleu", value: $settings.satBlue, range: -100...100)
-                slider("Magenta", value: $settings.satMagenta, range: -100...100)
+            DisclosureGroup("Objectif et géométrie") {
+                slider("Correction d'objectif", value: $settings.lensCorrection, range: 0...100)
+                slider("Distorsion", value: $settings.distortion, range: -100...100)
+                slider("Vignettage", value: $settings.vignetting, range: -100...100)
+                slider("Aberration chromatique", value: $settings.chromaticAberration, range: 0...100)
+                slider("Redressement horizon (°)", value: $settings.straighten, range: -10...10, format: "%+.1f")
+            }
+            DisclosureGroup("Texture, déhaze, courbes RVB") {
+                slider("Texture", value: $settings.texture, range: -100...100)
+                slider("Déhaze (anti-voile)", value: $settings.dehaze, range: -100...100)
+                slider("Courbe rouge", value: $settings.curveRed, range: -100...100)
+                slider("Courbe verte", value: $settings.curveGreen, range: -100...100)
+                slider("Courbe bleue", value: $settings.curveBlue, range: -100...100)
+            }
+            DisclosureGroup("HSL par couleur (teinte / saturation / luminance)") {
+                Group {
+                    slider("Rouge teinte", value: $settings.hueRed, range: -100...100)
+                    slider("Rouge saturation", value: $settings.satRed, range: -100...100)
+                    slider("Rouge luminance", value: $settings.lumRed, range: -100...100)
+                    slider("Orange teinte", value: $settings.hueOrange, range: -100...100)
+                    slider("Orange saturation", value: $settings.satOrange, range: -100...100)
+                    slider("Orange luminance", value: $settings.lumOrange, range: -100...100)
+                    slider("Jaune teinte", value: $settings.hueYellow, range: -100...100)
+                    slider("Jaune saturation", value: $settings.satYellow, range: -100...100)
+                    slider("Jaune luminance", value: $settings.lumYellow, range: -100...100)
+                }
+                Group {
+                    slider("Vert teinte", value: $settings.hueGreen, range: -100...100)
+                    slider("Vert saturation", value: $settings.satGreen, range: -100...100)
+                    slider("Vert luminance", value: $settings.lumGreen, range: -100...100)
+                    slider("Bleu teinte", value: $settings.hueBlue, range: -100...100)
+                    slider("Bleu saturation", value: $settings.satBlue, range: -100...100)
+                    slider("Bleu luminance", value: $settings.lumBlue, range: -100...100)
+                    slider("Magenta teinte", value: $settings.hueMagenta, range: -100...100)
+                    slider("Magenta saturation", value: $settings.satMagenta, range: -100...100)
+                    slider("Magenta luminance", value: $settings.lumMagenta, range: -100...100)
+                }
+            }
+            DisclosureGroup("Bruit, masquage, grain") {
+                slider("Bruit luminance", value: $settings.noiseLuminance, range: 0...100)
+                slider("Bruit couleur", value: $settings.noiseColor, range: 0...100)
+                slider("Masquage de netteté", value: $settings.sharpenMasking, range: 0...100)
+                slider("Grain argentique", value: $settings.grain, range: 0...100)
             }
             .font(.callout)
             Toggle("Noir et blanc", isOn: $settings.monochrome)
@@ -436,7 +571,10 @@ struct EditorView: View {
                             if let saved = target.autoSettings {
                                 use = saved
                             } else if let (_, autoSettings) = try? AutoEngine.analyzeAndSettings(
-                                url: target.url, base: current, iso: target.metadata?.iso ?? 0) {
+                                url: target.url, base: current, iso: target.metadata?.iso ?? 0,
+                                focalLength: target.metadata?.focalLength ?? 0,
+                                aperture: target.metadata?.aperture ?? 0,
+                                hasLensInfo: !(target.metadata?.lens.isEmpty ?? true)) {
                                 use = autoSettings
                             }
                         }
