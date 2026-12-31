@@ -27,6 +27,13 @@ targets:
       - path: Vendor/LibRaw/src
         excludes:
           - "Makefile"
+          # Placeholders LibRaw (build sans postprocessing) : ils
+          # redéfinissent dcraw_process, dcraw_make_mem_*, etc. déjà
+          # fournis par les vraies implémentations -> 13 symboles
+          # dupliqués au link (run 52913353084).
+          - "postprocessing/postprocessing_ph.cpp"
+          - "preprocessing/preprocessing_ph.cpp"
+          - "write/write_ph.cpp"
     dependencies:
       - sdk: libz.tbd
     settings:
