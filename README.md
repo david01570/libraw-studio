@@ -16,7 +16,7 @@ Aucun décodage natif iOS n'est utilisé pour le RAW.
 - Aperçu intégré au fichier, comparaison avant/après
 - Métadonnées : boîtier, objectif, dimensions, ISO, vitesse, ouverture,
   focale, date, GPS quand présent
-- **Auto professionnel (1.5, rendu naturel)** : prise de photo dans l'app ou import,
+- **Auto professionnel (1.6, bouton Analyser toujours réactif)** : prise de photo dans l'app ou import,
   analyse automatique complète (histogramme, contre-jour, hautes lumières,
   ombres, dominante, vignettage des coins, voile, horizon, peau probable,
   bruit, netteté, métadonnées objectif/focale/ouverture/ISO), puis
@@ -61,4 +61,4 @@ Aucun décodage natif iOS n'est utilisé pour le RAW.
 
 GitHub Actions, runner macOS : récupération de LibRaw 0.22.3, XcodeGen,
 archive Release non signée, packaging `Payload/` en `.ipa`, artefact
-`RAWStudio-1.0-NON-SIGNE` (nom historique, IPA 1.5 dedans).
+`RAWStudio-1.0-NON-SIGNE` (nom historique, IPA 1.6 dedans).

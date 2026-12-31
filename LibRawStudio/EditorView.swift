@@ -18,6 +18,7 @@ struct EditorView: View {
     @State private var autoStep: String?
     @State private var autoProgress: Double = 0
     @State private var autoRunning = false
+    @State private var autoStatus: String?
     @State private var batchAuto = true
     @State private var autoReport: [String] = []
     @State private var preAutoSettings: DevelopSettings?
@@ -49,6 +50,7 @@ struct EditorView: View {
         .task {
             if let auto = item.autoSettings {
                 settings = auto
+                autoStatus = "Auto déjà appliqué à l'import. Touchez « Analyser… » pour le refaire un par un, depuis zéro."
                 await render()
             } else if autoOnImport, item.isSupported {
                 await runAuto()
@@ -56,7 +58,12 @@ struct EditorView: View {
                 await render()
             }
         }
-        .onChange(of: settings) { _, _ in scheduleRender() }
+        .onChange(of: settings) { _, _ in
+            // Pendant l'auto, chaque étape rend l'aperçu elle-même :
+            // ne pas lancer en plus des rendus concurrents qui se
+            // marchent dessus et peuvent figer la progression.
+            if !autoRunning { scheduleRender() }
+        }
         .sheet(isPresented: $showShare) { ShareSheet(urls: shareURLs) }
         .alert("RAW Studio", isPresented: Binding(get: { message != nil },
                                                  set: { if !$0 { message = nil } })) {
@@ -106,14 +113,22 @@ struct EditorView: View {
                 ProgressView(value: autoProgress)
                 Text(autoStep ?? "Analyse de la photo…")
                     .font(.callout).foregroundStyle(.secondary)
+            } else if let autoStatus {
+                Text(autoStatus)
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            Button { Task { await runAuto() } } label: {
-                Label("Analyser et appliquer tous les réglages pro, un par un",
+            // Jamais désactivé en silence : le clic produit toujours un
+            // effet visible (progression immédiate ou message clair).
+            // En 1.5, un état autoRunning resté bloqué ou une photo
+            // déjà analysée donnaient l'impression que rien ne se passe.
+            Button { startAuto() } label: {
+                Label(autoRunning
+                      ? "Analyse en cours…"
+                      : "Analyser et appliquer tous les réglages pro, un par un",
                       systemImage: "wand.and.stars")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(autoRunning || !item.isSupported)
             if preAutoSettings != nil || lastAutoSettings != nil {
                 HStack {
                     Button { undoAuto() } label: {
@@ -154,32 +169,85 @@ struct EditorView: View {
         .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 
+    /// Clic sur « Analyser… » : effet visible immédiat, sur le thread
+    /// principal, avant même de lancer la tâche d'analyse.
+    @MainActor
+    private func startAuto() {
+        if autoRunning {
+            message = "Analyse déjà en cours, laisse-la finir : la progression est affichée au-dessus du bouton."
+            return
+        }
+        guard item.isSupported else {
+            message = item.error ?? "Cette photo n'est pas prise en charge : analyse impossible."
+            return
+        }
+        autoRunning = true
+        autoProgress = 0.02
+        autoStep = "Analyse de la photo…"
+        autoStatus = nil
+        Task { @MainActor in await runAuto() }
+    }
+
     /// Analyse puis application réglage par réglage, visible étape par étape.
+    /// Tout l'état d'interface est touché sur le thread principal : en 1.5,
+    /// des mutations d'état hors thread principal pouvaient laisser le
+    /// bouton apparemment actif alors que l'auto était bloqué, et le clic
+    /// ne produisait alors aucun effet visible.
+    @MainActor
     private func runAuto() async {
-        guard item.isSupported, !autoRunning else { return }
+        guard item.isSupported else {
+            autoRunning = false
+            autoStep = nil
+            autoProgress = 0
+            message = item.error ?? "Cette photo n'est pas prise en charge : analyse impossible."
+            return
+        }
         autoRunning = true
         autoProgress = 0.03
         autoStep = "Analyse de la photo : histogramme, contre-jour, soleil et halo, hautes lumières, ombres…"
+        autoStatus = nil
         let url = item.url
-        let base = settings
+        // Refaire l'auto repart d'une base neutre (cadrage conservé) :
+        // sur une photo déjà analysée, les réglages se voient alors
+        // se poser un par un au lieu de rester identiques à l'écran.
+        var base = DevelopSettings()
+        base.cropRatio = settings.cropRatio
+        base.cropInset = settings.cropInset
+        base.rotation = settings.rotation
+        base.quality = settings.quality
         let iso = item.metadata?.iso ?? 0
         let focal = item.metadata?.focalLength ?? 0
         let aperture = item.metadata?.aperture ?? 0
         let hasLens = !(item.metadata?.lens.isEmpty ?? true)
         preAutoSettings = settings
         autoReport = []
-        let result = await Task.detached(priority: .userInitiated) {
-            try? AutoEngine.analyzeAndSettings(url: url, base: base, iso: iso,
-                                               focalLength: focal, aperture: aperture,
-                                               hasLensInfo: hasLens)
-        }.value
-        guard let (found, target) = result else {
+        // Erreur remontée telle quelle, jamais avalée en silence.
+        let result: Result<(PhotoAnalysis, DevelopSettings), Error> =
+            await Task.detached(priority: .userInitiated) {
+                Result {
+                    try AutoEngine.analyzeAndSettings(url: url, base: base, iso: iso,
+                                                      focalLength: focal, aperture: aperture,
+                                                      hasLensInfo: hasLens)
+                }
+            }.value
+        let found: PhotoAnalysis
+        let target: DevelopSettings
+        switch result {
+        case .failure(let error):
             autoRunning = false
             autoStep = nil
-            message = "Analyse automatique impossible sur cette photo."
+            autoProgress = 0
+            autoStatus = "Analyse impossible sur cette photo."
+            message = "Analyse automatique impossible : \(error.localizedDescription)"
             await render()
             return
+        case .success(let pair):
+            found = pair.0
+            target = pair.1
         }
+        // Repartir visiblement de zéro avant de poser les réglages.
+        settings = base
+        await render()
         analysis = found
         autoStep = found.diagnostic
         autoProgress = 0.12
@@ -262,6 +330,13 @@ struct EditorView: View {
              { $0.cropInset = target.cropInset })
         ]
         for (index, step) in steps.enumerated() {
+            if Task.isCancelled {
+                autoRunning = false
+                autoStep = nil
+                autoProgress = 0
+                autoStatus = "Analyse interrompue à l'étape \(index + 1)/\(steps.count). Touchez « Analyser… » pour recommencer."
+                return
+            }
             autoStep = "Réglage \(index + 1)/\(steps.count) : \(step.0) — \(step.1)"
             var next = settings
             step.2(&next)
@@ -278,19 +353,32 @@ struct EditorView: View {
         autoRunning = false
         autoStep = nil
         autoProgress = 0
+        autoStatus = "Terminé : \(found.diagnostic). Curseurs modifiables ci-dessous, ou touchez « Analyser… » pour refaire."
     }
 
+    @MainActor
     private func undoAuto() {
-        guard let pre = preAutoSettings else { return }
+        guard let pre = preAutoSettings else {
+            message = "Rien à annuler : aucun auto à défaire."
+            return
+        }
         lastAutoSettings = settings
         settings = pre
         preAutoSettings = nil
+        autoStatus = "Auto annulé, réglages d'avant restaurés."
+        scheduleRender()
     }
 
+    @MainActor
     private func redoAuto() {
-        guard let last = lastAutoSettings else { return }
+        guard let last = lastAutoSettings else {
+            message = "Rien à refaire : lance d'abord une analyse."
+            return
+        }
         preAutoSettings = settings
         settings = last
+        autoStatus = "Auto refait : réglages automatiques réappliqués."
+        scheduleRender()
     }
 
     private var presets: some View {
@@ -513,6 +601,9 @@ struct EditorView: View {
         }
     }
 
+    /// Aperçu avec délai maximal : un développement lent ne doit jamais
+    /// figer la progression de l'auto (impression que rien ne se passe).
+    @MainActor
     private func render() async {
         guard item.isSupported else {
             if preview == nil { message = item.error ?? "Format non pris en charge." }
@@ -520,11 +611,22 @@ struct EditorView: View {
         }
         let url = item.url
         let current = settings
-        let image = await Task.detached(priority: .userInitiated) {
-            try? RawEngine.develop(url: url, settings: current, halfSize: true)
-        }.value
+        let image: UIImage? = await withTaskGroup(of: UIImage?.self) { group in
+            group.addTask(priority: .userInitiated) {
+                try? RawEngine.develop(url: url, settings: current, halfSize: true)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
         if let image { preview = image }
-        else if preview == nil { message = item.error ?? "Développement de l'aperçu impossible." }
+        else if preview == nil, !autoRunning {
+            message = item.error ?? "Développement de l'aperçu impossible."
+        }
     }
 
     private func exportCurrent(fullResolution: Bool) {
