@@ -65,9 +65,9 @@ struct DevelopSettings: Codable, Equatable, Hashable {
     var sunHaloRadius: Double = 0.24  // rayon de la couronne, fraction du petit côté
 
     static let naturel = DevelopSettings()
-    static let punchy = DevelopSettings(contrast: 22, saturation: 28, vibrance: 18, sharpness: 35)
+    static let punchy = DevelopSettings(contrast: 14, saturation: 16, vibrance: 12, sharpness: 28)
     static let portrait = DevelopSettings(contrast: -6, saturation: -8, vibrance: 6, shadows: 18, sharpness: 15)
-    static let paysage = DevelopSettings(contrast: 16, saturation: 24, vibrance: 22, highlights: -20, shadows: 12, sharpness: 45)
+    static let paysage = DevelopSettings(contrast: 10, saturation: 13, vibrance: 13, highlights: -14, shadows: 9, sharpness: 32)
     static let noirBlanc = DevelopSettings(contrast: 28, sharpness: 40, monochrome: true)
 
     static let presets: [(String, DevelopSettings)] = [
@@ -477,14 +477,14 @@ enum RawEngine {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(CIVector(x: baseExtent.midX, y: baseExtent.midY), forKey: kCIInputCenterKey)
             f.setValue(max(baseExtent.width, baseExtent.height) * 0.75, forKey: kCIInputRadiusKey)
-            f.setValue(distortionAmount / 100 * 0.35, forKey: kCIInputScaleKey)
+            f.setValue(distortionAmount / 100 * 0.16, forKey: kCIInputScaleKey)
             if let out = f.outputImage { image = out.cropped(to: baseExtent) }
         }
         // 2. Vignettage : éclaircit les coins assombris par l'objectif
         //    (valeur négative = vignettage créatif).
         if s.vignetting != 0, let f = CIFilter(name: "CIVignette") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(-s.vignetting / 100 * 1.4, forKey: "inputIntensity")
+            f.setValue(-s.vignetting / 100 * 0.75, forKey: "inputIntensity")
             f.setValue(1.6, forKey: "inputRadius")
             if let out = f.outputImage { image = out.cropped(to: baseExtent) }
         }
@@ -514,15 +514,15 @@ enum RawEngine {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
             // Température positive = plus chaud ; teinte positive = magenta.
-            f.setValue(CIVector(x: 6500 - s.temperature * 25, y: s.tint * 0.5),
+            f.setValue(CIVector(x: 6500 - s.temperature * 13, y: s.tint * 0.28),
                        forKey: "inputTargetNeutral")
             if let out = f.outputImage { image = out }
         }
         if s.contrast != 0 || s.saturation != 0 || s.monochrome,
            let f = CIFilter(name: "CIColorControls") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(1 + s.contrast / 200, forKey: kCIInputContrastKey)
-            f.setValue(s.monochrome ? 0 : max(0, 1 + s.saturation / 100), forKey: kCIInputSaturationKey)
+            f.setValue(1 + s.contrast / 280, forKey: kCIInputContrastKey)
+            f.setValue(s.monochrome ? 0 : max(0, 1 + s.saturation / 150), forKey: kCIInputSaturationKey)
             if let out = f.outputImage { image = out }
         }
         // Déhaze / anti-voile : perce le voile atmosphérique ou le
@@ -530,23 +530,23 @@ enum RawEngine {
         if s.dehaze != 0 {
             if let f = CIFilter(name: "CIColorControls") {
                 f.setValue(image, forKey: kCIInputImageKey)
-                f.setValue(1 + s.dehaze / 100 * 0.22, forKey: kCIInputContrastKey)
-                f.setValue(s.monochrome ? 0 : 1 + s.dehaze / 100 * 0.18, forKey: kCIInputSaturationKey)
-                f.setValue(-s.dehaze / 100 * 0.05, forKey: kCIInputBrightnessKey)
+                f.setValue(1 + s.dehaze / 100 * 0.10, forKey: kCIInputContrastKey)
+                f.setValue(s.monochrome ? 0 : 1 + s.dehaze / 100 * 0.07, forKey: kCIInputSaturationKey)
+                f.setValue(-s.dehaze / 100 * 0.02, forKey: kCIInputBrightnessKey)
                 if let out = f.outputImage { image = out }
             }
         }
         if s.vibrance != 0 && !s.monochrome,
            let f = CIFilter(name: "CIVibrance") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(s.vibrance / 100, forKey: "inputAmount")
+            f.setValue(s.vibrance / 100 * 0.55, forKey: "inputAmount")
             if let out = f.outputImage { image = out }
         }
         if s.highlights != 0 || s.shadows != 0,
            let f = CIFilter(name: "CIHighlightShadowAdjust") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(1 + s.highlights / 100, forKey: "inputHighlightAmount")
-            f.setValue(s.shadows / 100, forKey: "inputShadowAmount")
+            f.setValue(1 + s.highlights / 165, forKey: "inputHighlightAmount")
+            f.setValue(s.shadows / 155, forKey: "inputShadowAmount")
             if let out = f.outputImage { image = out }
         }
         // Halo du soleil : compression locale et douce du disque et de la
@@ -564,9 +564,9 @@ enum RawEngine {
             func pt(_ x: Double, _ y: Double) -> CIVector {
                 CIVector(x: x, y: min(1, max(0, y)))
             }
-            var y1 = 0.25 - s.blackPoint / 100 * 0.09 - s.curve / 100 * 0.06
-            var y2 = 0.5 + s.midtones / 100 * 0.14 + s.gamma / 100 * 0.10
-            var y3 = 0.75 + s.whitePoint / 100 * 0.07 + s.curve / 100 * 0.06
+            var y1 = 0.25 - s.blackPoint / 100 * 0.045 - s.curve / 100 * 0.03
+            var y2 = 0.5 + s.midtones / 100 * 0.07 + s.gamma / 100 * 0.05
+            var y3 = 0.75 + s.whitePoint / 100 * 0.035 + s.curve / 100 * 0.03
             y1 = min(0.45, max(0.02, y1)); y2 = min(0.72, max(0.28, y2)); y3 = min(0.98, max(0.55, y3))
             if y2 < y1 + 0.05 { y2 = y1 + 0.05 }
             if y3 < y2 + 0.05 { y3 = y2 + 0.05 }
@@ -617,15 +617,15 @@ enum RawEngine {
         // Clarté : contraste local qui fait « piquer » le contre-jour.
         if s.clarity != 0, let f = CIFilter(name: "CIUnsharpMask") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(9.0, forKey: kCIInputRadiusKey)
-            f.setValue(s.clarity / 100 * 0.85, forKey: kCIInputIntensityKey)
+            f.setValue(7.0, forKey: kCIInputRadiusKey)
+            f.setValue(s.clarity / 100 * 0.36, forKey: kCIInputIntensityKey)
             if let out = f.outputImage { image = out }
         }
         // Texture : détail fin (peau, matière), rayon court.
         if s.texture != 0, let f = CIFilter(name: "CIUnsharpMask") {
             f.setValue(image, forKey: kCIInputImageKey)
             f.setValue(2.2, forKey: kCIInputRadiusKey)
-            f.setValue(s.texture / 100 * 0.7, forKey: kCIInputIntensityKey)
+            f.setValue(s.texture / 100 * 0.32, forKey: kCIInputIntensityKey)
             if let out = f.outputImage { image = out.cropped(to: baseExtent) }
         }
         // Netteté avec masquage : le masquage protège les zones unies
@@ -633,7 +633,7 @@ enum RawEngine {
         if s.sharpness > 0,
            let f = CIFilter(name: "CISharpenLuminance") {
             f.setValue(image, forKey: kCIInputImageKey)
-            f.setValue(s.sharpness / 100 * 1.2, forKey: kCIInputSharpnessKey)
+            f.setValue(s.sharpness / 100 * 0.62, forKey: kCIInputSharpnessKey)
             if let out = f.outputImage {
                 if s.sharpenMasking > 0 {
                     image = dissolve(from: image, to: out,
@@ -661,23 +661,32 @@ enum RawEngine {
     }
 
 
-    /// Réduit le halo lumineux du soleil par trois masques radiaux très
-    /// progressifs (disque, couronne, voile large), chacun limité aux
-    /// pixels déjà lumineux. Le sujet sombre devant le soleil est donc
-    /// protégé, et les transitions floues évitent les artefacts.
+    /// Réduit le halo lumineux du soleil, version 1.5 douce et naturelle.
+    ///
+    /// Leçon du test réel 1.4 (lever de soleil de david) : trois masques
+    /// forts empilés, refroidissement et saturation renforcée créaient un
+    /// disque gris-blanc au centre, un anneau jaune-vert et un dôme visible.
+    /// Ici : aucune correction de couleur (ni refroidissement, ni saturation
+    /// ajoutée), seulement une très légère compression des hautes lumières,
+    /// masques radiaux extrêmement progressifs et fortement floutés, centre
+    /// du soleil presque intact pour garder sa chaleur. Même curseur à 100,
+    /// le résultat reste naturel.
     static func sunHaloReduction(_ image: CIImage, settings s: DevelopSettings) -> CIImage {
         let extent = image.extent
         guard extent.width > 8, extent.height > 8 else { return image }
-        let amount = min(1, max(0, s.sunHalo / 100))
+        // Courbe douce : l'auto (12-34) agit à peine, le manuel reste borné.
+        let raw = min(1, max(0, s.sunHalo / 100))
+        let amount = pow(raw, 1.25)
         let shortSide = min(extent.width, extent.height)
         let center = CIVector(x: extent.minX + min(1, max(0, s.sunCenterX)) * extent.width,
                               y: extent.minY + min(1, max(0, s.sunCenterY)) * extent.height)
-        let coreRadius = max(6, shortSide * CGFloat(min(0.20, max(0.012, s.sunRadius))))
-        let haloRadius = max(coreRadius * 2.2,
-                             shortSide * CGFloat(min(0.55, max(0.08, s.sunHaloRadius))))
+        let coreRadius = max(6, shortSide * CGFloat(min(0.16, max(0.012, s.sunRadius))))
+        let haloRadius = max(coreRadius * 2.4,
+                             shortSide * CGFloat(min(0.38, max(0.08, s.sunHaloRadius))))
 
-        // Masque des hautes lumières : noir sous 55 % de luminance,
-        // blanc dans le disque cramé, transition douce et floutée.
+        // Masque des très hautes lumières seulement : rien sous 62 % de
+        // luminance, montée lente, plafond à 0,75, gros flou. Le sujet en
+        // contre-jour et le ciel normal ne sont pas touchés.
         var highlightMask = image
         if let mono = CIFilter(name: "CIColorControls") {
             mono.setValue(highlightMask, forKey: kCIInputImageKey)
@@ -688,15 +697,15 @@ enum RawEngine {
         if let curve = CIFilter(name: "CIToneCurve") {
             curve.setValue(highlightMask, forKey: kCIInputImageKey)
             curve.setValue(CIVector(x: 0, y: 0), forKey: "inputPoint0")
-            curve.setValue(CIVector(x: 0.48, y: 0.02), forKey: "inputPoint1")
-            curve.setValue(CIVector(x: 0.72, y: 0.42), forKey: "inputPoint2")
-            curve.setValue(CIVector(x: 0.90, y: 0.88), forKey: "inputPoint3")
-            curve.setValue(CIVector(x: 1, y: 1), forKey: "inputPoint4")
+            curve.setValue(CIVector(x: 0.62, y: 0), forKey: "inputPoint1")
+            curve.setValue(CIVector(x: 0.82, y: 0.22), forKey: "inputPoint2")
+            curve.setValue(CIVector(x: 0.94, y: 0.55), forKey: "inputPoint3")
+            curve.setValue(CIVector(x: 1, y: 0.75), forKey: "inputPoint4")
             if let out = curve.outputImage { highlightMask = out }
         }
         if let blur = CIFilter(name: "CIGaussianBlur") {
             blur.setValue(highlightMask, forKey: kCIInputImageKey)
-            blur.setValue(max(2, shortSide * 0.006), forKey: kCIInputRadiusKey)
+            blur.setValue(max(4, shortSide * 0.014), forKey: kCIInputRadiusKey)
             if let out = blur.outputImage { highlightMask = out.cropped(to: extent) }
         }
 
@@ -708,6 +717,13 @@ enum RawEngine {
             gradient.setValue(CIColor(red: 1, green: 1, blue: 1, alpha: 1), forKey: "inputColor0")
             gradient.setValue(CIColor(red: 0, green: 0, blue: 0, alpha: 1), forKey: "inputColor1")
             guard var mask = gradient.outputImage?.cropped(to: extent) else { return nil }
+            // Adoucissement supplémentaire : aucun bord de masque visible,
+            // donc aucun anneau.
+            if let blur = CIFilter(name: "CIGaussianBlur") {
+                blur.setValue(mask, forKey: kCIInputImageKey)
+                blur.setValue(max(6, shortSide * 0.02), forKey: kCIInputRadiusKey)
+                if let out = blur.outputImage { mask = out.cropped(to: extent) }
+            }
             if let multiply = CIFilter(name: "CIMultiplyCompositing") {
                 multiply.setValue(mask, forKey: kCIInputImageKey)
                 multiply.setValue(highlightMask, forKey: kCIInputBackgroundImageKey)
@@ -725,8 +741,12 @@ enum RawEngine {
             return mask
         }
 
+        // Correction volontairement sans couleur : hautes lumières et
+        // exposition seulement, saturation inchangée ou à peine calmée.
+        // C'est le refroidissement + saturation de la 1.4 qui peignait
+        // le disque en gris et l'anneau en jaune-vert.
         func corrected(_ source: CIImage, exposure: Double, highlight: Double,
-                       saturation: Double, contrast: Double, cooling: Double) -> CIImage {
+                       saturation: Double) -> CIImage {
             var out = source
             if let f = CIFilter(name: "CIHighlightShadowAdjust") {
                 f.setValue(out, forKey: kCIInputImageKey)
@@ -734,24 +754,16 @@ enum RawEngine {
                 f.setValue(0, forKey: "inputShadowAmount")
                 if let next = f.outputImage { out = next }
             }
-            if let f = CIFilter(name: "CIExposureAdjust") {
+            if exposure != 0, let f = CIFilter(name: "CIExposureAdjust") {
                 f.setValue(out, forKey: kCIInputImageKey)
                 f.setValue(exposure, forKey: kCIInputEVKey)
                 if let next = f.outputImage { out = next }
             }
-            if !s.monochrome, cooling != 0, let f = CIFilter(name: "CITemperatureAndTint") {
+            if saturation != 1, !s.monochrome, let f = CIFilter(name: "CIColorControls") {
                 f.setValue(out, forKey: kCIInputImageKey)
-                f.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
-                // Cible plus froide : calme la couronne jaune/blanche et
-                // laisse revenir le bleu du ciel.
-                f.setValue(CIVector(x: 6500 + cooling, y: -4), forKey: "inputTargetNeutral")
-                if let next = f.outputImage { out = next }
-            }
-            if let f = CIFilter(name: "CIColorControls") {
-                f.setValue(out, forKey: kCIInputImageKey)
-                f.setValue(contrast, forKey: kCIInputContrastKey)
-                f.setValue(s.monochrome ? 0 : saturation, forKey: kCIInputSaturationKey)
-                f.setValue(-0.015 * amount, forKey: kCIInputBrightnessKey)
+                f.setValue(1, forKey: kCIInputContrastKey)
+                f.setValue(saturation, forKey: kCIInputSaturationKey)
+                f.setValue(0, forKey: kCIInputBrightnessKey)
                 if let next = f.outputImage { out = next }
             }
             return out.cropped(to: extent)
@@ -766,36 +778,31 @@ enum RawEngine {
         }
 
         var result = image
-        // 1. Voile large et reflets parasites : déhaze local très doux.
+        // 1. Voile large : à peine perceptible, très étalé.
         result = blend(result,
-                       corrected: corrected(result, exposure: -0.28 * amount,
-                                            highlight: 1 - 0.28 * amount,
-                                            saturation: 1 + 0.22 * amount,
-                                            contrast: 1 + 0.10 * amount,
-                                            cooling: 420 * amount),
-                       mask: radialMask(inner: haloRadius * 0.55,
-                                        outer: haloRadius * 1.85,
-                                        strength: 0.42 * amount))
-        // 2. Couronne : atténuation principale et récupération du ciel.
+                       corrected: corrected(result, exposure: -0.10 * amount,
+                                            highlight: 1 - 0.10 * amount,
+                                            saturation: 1 - 0.02 * amount),
+                       mask: radialMask(inner: haloRadius * 0.7,
+                                        outer: haloRadius * 2.3,
+                                        strength: 0.30 * amount))
+        // 2. Couronne : atténuation principale, mais le masque commence
+        //    hors du disque pour ne jamais griser le centre du soleil.
         result = blend(result,
-                       corrected: corrected(result, exposure: -0.78 * amount,
-                                            highlight: 1 - 0.58 * amount,
-                                            saturation: 1 + 0.38 * amount,
-                                            contrast: 1 + 0.13 * amount,
-                                            cooling: 760 * amount),
-                       mask: radialMask(inner: coreRadius * 0.75,
-                                        outer: haloRadius,
-                                        strength: 0.88 * amount))
-        // 3. Disque solaire : compression douce, sans bord dur.
+                       corrected: corrected(result, exposure: -0.26 * amount,
+                                            highlight: 1 - 0.24 * amount,
+                                            saturation: 1 - 0.04 * amount),
+                       mask: radialMask(inner: coreRadius * 1.5,
+                                        outer: haloRadius * 1.3,
+                                        strength: 0.48 * amount))
+        // 3. Disque : compression infime, chaleur et blanc du soleil gardés.
         result = blend(result,
-                       corrected: corrected(result, exposure: -1.05 * amount,
-                                            highlight: 1 - 0.68 * amount,
-                                            saturation: 1 + 0.16 * amount,
-                                            contrast: 1 + 0.06 * amount,
-                                            cooling: 260 * amount),
-                       mask: radialMask(inner: coreRadius * 0.25,
-                                        outer: coreRadius * 1.85,
-                                        strength: 0.72 * amount))
+                       corrected: corrected(result, exposure: -0.14 * amount,
+                                            highlight: 1 - 0.12 * amount,
+                                            saturation: 1),
+                       mask: radialMask(inner: coreRadius * 0.15,
+                                        outer: coreRadius * 2.6,
+                                        strength: 0.28 * amount))
         return result
     }
 
@@ -826,7 +833,7 @@ enum RawEngine {
             cc.setValue(0.35, forKey: kCIInputSaturationKey)
             if let out = cc.outputImage { soft = out }
         }
-        return dissolve(from: image, to: soft, fraction: amount * 0.30)
+        return dissolve(from: image, to: soft, fraction: amount * 0.16)
     }
 
     static func addGrain(_ image: CIImage, amount: Double) -> CIImage {
@@ -856,7 +863,7 @@ enum RawEngine {
             func channelCurve(_ v: Double, _ amount: Double) -> Double {
                 // Courbe en S par canal : amount > 0 renforce ce canal
                 // dans les tons moyens-hauts, < 0 le calme.
-                let sCurve = v + sin((v - 0.5) * Double.pi) * 0.5 * (amount / 100) * 0.35
+                let sCurve = v + sin((v - 0.5) * Double.pi) * 0.5 * (amount / 100) * 0.16
                 return min(1, max(0, sCurve))
             }
             var cube = [Float]()
@@ -878,12 +885,12 @@ enum RawEngine {
                             for idx in 0..<6 {
                                 var d = abs(hue - centers[idx]); d = min(d, 360 - d)
                                 let weight = max(0, 1 - d / 55)
-                                satFactor += weight * sats[idx] / 100
-                                hueShift += weight * hues[idx] * 0.45 // degrés
-                                lumFactor += weight * lums[idx] / 100 * 0.6
+                                satFactor += weight * sats[idx] / 170
+                                hueShift += weight * hues[idx] * 0.25 // degrés
+                                lumFactor += weight * lums[idx] / 100 * 0.32
                             }
-                            satFactor = min(2.2, max(0, satFactor))
-                            lumFactor = min(1.8, max(0.25, lumFactor))
+                            satFactor = min(1.38, max(0.55, satFactor))
+                            lumFactor = min(1.32, max(0.68, lumFactor))
                             // Rotation de teinte approximée par permutation
                             // douce des canaux selon l'angle demandé.
                             if hueShift != 0 {

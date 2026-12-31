@@ -284,11 +284,11 @@ enum AutoEngine {
                 a.sunCenterY = clamp(1 - cy / Double(max(1, h - 1)), 0, 1)
                 a.sunRadius = clamp(sqrt(Double(coreCount) / Double.pi) / shortSide,
                                     0.012, 0.18)
-                var haloRadius = clamp(a.sunRadius * 4.4, 0.13, 0.42)
+                var haloRadius = clamp(a.sunRadius * 3.6, 0.11, 0.32)
                 if falloff > 0.03 {
                     let target = far + falloff * 0.32
                     for bin in 2..<profile.count where profile[bin] > 0 && profile[bin] <= target {
-                        haloRadius = clamp(bounds[bin + 1], 0.11, 0.46)
+                        haloRadius = clamp(bounds[bin + 1], 0.10, 0.34)
                         break
                     }
                 }
@@ -364,11 +364,11 @@ enum AutoEngine {
         ev *= (1 - backlight * 0.45)
         if a.clippedHighlights > 0.08 { ev -= 0.35 }
         if a.clippedHighlights > 0.2 { ev -= 0.3 }
-        s.exposure = clamp(ev, -1.2, 1.4)
+        s.exposure = clamp(ev * 0.72, -0.65, 0.75)
 
         // Contre-jour : déboucher fort les ombres, récupérer les hautes lumières.
-        s.shadows = clamp(18 + backlight * 62 + a.clippedShadows * 90, 0, 88)
-        s.highlights = clamp(-(12 + backlight * 48 + a.clippedHighlights * 160), -88, 0)
+        s.shadows = clamp(8 + backlight * 32 + a.clippedShadows * 42, 0, 46)
+        s.highlights = clamp(-(6 + backlight * 24 + a.clippedHighlights * 72), -46, 0)
         s.highlightRecovery = true
 
         // Halo du soleil : intensité calculée depuis la force de la
@@ -378,46 +378,48 @@ enum AutoEngine {
         s.sunCenterY = a.sunCenterY
         s.sunRadius = a.sunRadius
         s.sunHaloRadius = a.sunHaloRadius
+        // 1.5 : plafond bas volontaire. En 1.4, 45-96 empilé sur trois
+        // masques créait disque gris et anneau jaune-vert sur le soleil.
         s.sunHalo = a.sunDetected
-            ? clamp(40 + a.sunHaloScore * 40 + a.sunConfidence * 18
-                    + min(10, a.clippedHighlights * 45), 45, 96)
+            ? clamp(10 + a.sunHaloScore * 15 + a.sunConfidence * 7
+                    + min(4, a.clippedHighlights * 18), 12, 34)
             : 0
 
         // Balance des noirs et des blancs, tons moyens, gamma, courbe.
         // Noir profond seulement si les ombres ne sont pas déjà bouchées.
-        s.blackPoint = a.clippedShadows > 0.12 ? -18 : (a.dynamicRange < 0.5 ? 22 : 10)
-        s.whitePoint = a.clippedHighlights > 0.06 ? -14 : (a.dynamicRange < 0.5 ? 20 : 8)
-        s.midtones = clamp((0.42 - a.medianLuminance) * 90 + backlight * 22, -35, 55)
-        s.gamma = clamp((0.40 - a.meanLuminance) * 55, -30, 40)
-        s.curve = clamp(14 + (0.75 - a.dynamicRange) * 45 + backlight * 10, 0, 55)
+        s.blackPoint = a.clippedShadows > 0.12 ? -8 : (a.dynamicRange < 0.5 ? 10 : 5)
+        s.whitePoint = a.clippedHighlights > 0.06 ? -7 : (a.dynamicRange < 0.5 ? 9 : 4)
+        s.midtones = clamp((0.42 - a.medianLuminance) * 48 + backlight * 10, -16, 26)
+        s.gamma = clamp((0.40 - a.meanLuminance) * 28, -14, 18)
+        s.curve = clamp(6 + (0.75 - a.dynamicRange) * 20 + backlight * 4, 0, 24)
 
         // Contraste et clarté : « ça pique », surtout en contre-jour voilé.
-        s.contrast = clamp(8 + (0.8 - a.dynamicRange) * 42 + backlight * 8, -5, 42)
-        s.clarity = clamp(22 + backlight * 34 + (0.7 - a.dynamicRange) * 25, 10, 62)
+        s.contrast = clamp(4 + (0.8 - a.dynamicRange) * 18 + backlight * 3, -3, 18)
+        s.clarity = clamp(8 + backlight * 15 + (0.7 - a.dynamicRange) * 10, 4, 26)
 
         // Balance des blancs d'après les pixels neutres.
         let g = max(0.02, a.neutralGreen)
         let warmCast = (a.neutralRed - a.neutralBlue) / g   // >0 : dominante chaude
         let greenCast = (a.neutralGreen - (a.neutralRed + a.neutralBlue) / 2) / g
-        s.temperature = clamp(-warmCast * 130, -45, 45)
-        s.tint = clamp(greenCast * 160, -40, 40)
+        s.temperature = clamp(-warmCast * 52, -17, 17)
+        s.tint = clamp(greenCast * 66, -15, 15)
 
         // Couleurs : vibrance d'abord, saturation ensuite, puis par couleur.
-        s.vibrance = clamp((0.42 - a.meanSaturation) * 95 + 12, 0, 55)
-        s.saturation = clamp((0.38 - a.meanSaturation) * 55, -12, 30)
+        s.vibrance = clamp((0.38 - a.meanSaturation) * 52 + 4, 0, 22)
+        s.saturation = clamp((0.34 - a.meanSaturation) * 34, -8, 12)
         s.hue = 0
         let hueAdj = a.hueSaturations.map { sat -> Double in
-            sat <= 0 ? 0 : clamp((0.48 - sat) * 60, -22, 26)
+            sat <= 0 ? 0 : clamp((0.42 - sat) * 30, -12, 12)
         }
         s.satRed = hueAdj[0]; s.satOrange = hueAdj[1]; s.satYellow = hueAdj[2]
         s.satGreen = hueAdj[3]; s.satBlue = hueAdj[4]; s.satMagenta = hueAdj[5]
         // Ciel cramé en contre-jour : calmer le bleu pour garder de la matière.
-        if backlight > 0.35 { s.satBlue = clamp(s.satBlue - 12, -35, 26) }
+        if backlight > 0.35 { s.satBlue = clamp(s.satBlue - 6, -16, 12) }
 
         // Netteté et bruit : piquer sans amplifier le grain.
         let noisy = a.noiseEstimate > 0.018 || iso >= 1600
-        s.sharpness = clamp(noisy ? 26 : 48 - a.sharpnessEstimate * 160, 18, 62)
-        s.denoise = clamp((a.noiseEstimate - 0.008) * 2600 + (iso >= 3200 ? 45 : iso >= 1600 ? 30 : iso >= 800 ? 15 : 0), 0, 75)
+        s.sharpness = clamp(noisy ? 16 : 34 - a.sharpnessEstimate * 110, 12, 38)
+        s.denoise = clamp((a.noiseEstimate - 0.008) * 1800 + (iso >= 3200 ? 34 : iso >= 1600 ? 22 : iso >= 800 ? 10 : 0), 0, 55)
         if isRaw {
             s.noiseReduction = iso >= 3200 || a.noiseEstimate > 0.028 ? 2
                 : (iso >= 800 || a.noiseEstimate > 0.016 ? 1 : 0)
@@ -427,53 +429,53 @@ enum AutoEngine {
 
         // Objectif : correction d'après focale et objectif connu.
         if focalLength > 0 || hasLensInfo {
-            s.lensCorrection = hasLensInfo ? 75 : 45
+            s.lensCorrection = hasLensInfo ? 45 : 25
             // Grand-angle : distorsion en barillet à corriger ; télé : faible.
-            s.distortion = focalLength > 0 && focalLength < 20 ? 22
-                : focalLength < 28 ? 12 : focalLength > 85 ? -4 : 4
+            s.distortion = focalLength > 0 && focalLength < 20 ? 11
+                : focalLength < 28 ? 6 : focalLength > 85 ? -2 : 2
         } else {
-            s.lensCorrection = 25
+            s.lensCorrection = 12
             s.distortion = 0
         }
         // Vignettage mesuré dans les coins + grande ouverture.
-        s.vignetting = clamp(a.vignetteScore * 85
-                             + (aperture > 0 && aperture <= 2.8 ? 18 : 0), 0, 80)
+        s.vignetting = clamp(a.vignetteScore * 42
+                             + (aperture > 0 && aperture <= 2.8 ? 8 : 0), 0, 42)
         // Aberration chromatique : bords durs et hautes lumières cramées.
-        s.chromaticAberration = clamp(25 + a.clippedHighlights * 220
-                                      + (focalLength > 0 && focalLength < 24 ? 20 : 0), 15, 75)
+        s.chromaticAberration = clamp(14 + a.clippedHighlights * 110
+                                      + (focalLength > 0 && focalLength < 24 ? 10 : 0), 8, 42)
         // Texture : détail fin, douceur si peau probable ou bruit.
-        s.texture = a.skinWeight > 0.10 ? -12
-            : clamp(16 + (0.55 - a.dynamicRange) * 22 - (noisy ? 18 : 0), -10, 42)
+        s.texture = a.skinWeight > 0.10 ? -7
+            : clamp(7 + (0.55 - a.dynamicRange) * 10 - (noisy ? 10 : 0), -6, 18)
         // Déhaze : voile mesuré (noirs relevés, dynamique écrasée).
-        s.dehaze = clamp(a.hazeScore * 62 + backlight * 14, 0, 68)
+        s.dehaze = clamp(a.hazeScore * 27 + backlight * 6, 0, 30)
         // Courbe par canal RVB : équilibre les dominantes résiduelles.
-        s.curveRed = clamp(-warmCast * 55, -30, 30)
-        s.curveBlue = clamp(warmCast * 55, -30, 30)
-        s.curveGreen = clamp(-greenCast * 60, -30, 30)
+        s.curveRed = clamp(-warmCast * 24, -13, 13)
+        s.curveBlue = clamp(warmCast * 24, -13, 13)
+        s.curveGreen = clamp(-greenCast * 26, -13, 13)
         // HSL complet : teinte et luminance par famille, en plus de la
         // saturation déjà calculée. Ciel bleu trop clair assombri,
         // verdure relevée, peau protégée.
         let lumAdj = a.hueLuminances.map { lum -> Double in
-            lum <= 0 ? 0 : clamp((0.46 - lum) * 55, -26, 26)
+            lum <= 0 ? 0 : clamp((0.46 - lum) * 28, -13, 13)
         }
-        s.lumRed = lumAdj[0]; s.lumOrange = a.skinWeight > 0.08 ? clamp(lumAdj[1], -8, 12) : lumAdj[1]
+        s.lumRed = lumAdj[0]; s.lumOrange = a.skinWeight > 0.08 ? clamp(lumAdj[1], -5, 7) : lumAdj[1]
         s.lumYellow = lumAdj[2]; s.lumGreen = lumAdj[3]
-        s.lumBlue = backlight > 0.3 ? clamp(lumAdj[4] - 14, -34, 20) : lumAdj[4]
+        s.lumBlue = backlight > 0.3 ? clamp(lumAdj[4] - 7, -17, 11) : lumAdj[4]
         s.lumMagenta = lumAdj[5]
-        s.hueRed = clamp(-warmCast * 18, -12, 12)
-        s.hueOrange = a.skinWeight > 0.08 ? -4 : 0
-        s.hueYellow = clamp(-warmCast * 10, -10, 10)
-        s.hueGreen = clamp(greenCast * 22, -14, 14)
-        s.hueBlue = backlight > 0.3 ? 6 : 0
-        s.hueMagenta = clamp(-greenCast * 16, -12, 12)
+        s.hueRed = clamp(-warmCast * 8, -6, 6)
+        s.hueOrange = a.skinWeight > 0.08 ? -2 : 0
+        s.hueYellow = clamp(-warmCast * 5, -5, 5)
+        s.hueGreen = clamp(greenCast * 10, -7, 7)
+        s.hueBlue = backlight > 0.3 ? 3 : 0
+        s.hueMagenta = clamp(-greenCast * 7, -6, 6)
         // Bruit luminance et couleur séparés, masquage de netteté.
         s.noiseLuminance = s.denoise
-        s.noiseColor = clamp(s.denoise * 0.85 + (iso >= 1600 ? 18 : 0), 0, 85)
+        s.noiseColor = clamp(s.denoise * 0.8 + (iso >= 1600 ? 12 : 0), 0, 60)
         s.sharpenMasking = clamp(noisy ? 68 : (a.skinWeight > 0.10 ? 58 : 42), 25, 80)
         // Noir et blanc seulement si la photo est quasi monochrome.
         s.monochrome = a.meanSaturation < 0.05
         // Grain argentique si adapté : hauts ISO ou noir et blanc.
-        s.grain = s.monochrome ? 20 : (iso >= 3200 ? 14 : (noisy ? 8 : 0))
+        s.grain = s.monochrome ? 12 : (iso >= 3200 ? 8 : (noisy ? 4 : 0))
         // Horizon : redressement seulement si la détection est sûre.
         if a.tiltConfidence > 0.35, abs(a.tiltDegrees) > 0.6, abs(a.tiltDegrees) < 8 {
             s.straighten = clamp(-a.tiltDegrees, -8, 8)
